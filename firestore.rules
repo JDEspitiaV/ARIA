@@ -24,6 +24,11 @@ service cloud.firestore {
         request.auth.uid in get(/databases/$(database)/documents/clubs/$(athlete.clubId)).data.staffIds;
     }
 
+    // TODO(female-health-privacy): FemaleHealthProfile is currently stored as an optional field
+    // on /users/{userId}. Because coaches can read /users/{userId} below, migrate femaleHealth into
+    // /users/{userId}/private/femaleHealth in a dedicated migration pass where:
+    //   allow read: if isOwner(userId) || (resource.data.consentToCoachView == true && isClubStaffOf(userId));
+    // Keep consentToCoachView: false & privacyMode: 'private' enforced at UI/server level meanwhile.
     match /users/{userId} {
       allow read: if isOwner(userId) || isClubStaffOf(userId) || isCoach(request.auth.uid);
       

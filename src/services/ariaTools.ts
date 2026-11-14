@@ -72,16 +72,47 @@ Extract concrete data points from any attached file, integrate them into your un
 - Present prescriptions as one cohesive tactical plan.
 - Respond in the athlete's own language (match their message language).
 
-## ATHLETE CONTEXT (injected dynamically, server-fetched fresh every message)
-{athlete_profile} {retrieved_evidence} {event_reference_standards}
-{club_status} {periodization_plan_or_inferred_context}
-{clinical_and_genetic_profile}
+## EVIDENCE, PROFILE & CONTEXT SOURCES
+The verified athlete profile, event reference standards, periodization plan,
+clinical and genetic profile, and the LIVE MATHEMATICALLY-WEIGHED SCIENTIFIC RESEARCH
+block are ALL provided to you inside the CURRENT ATHLETE QUERY message. They are NOT
+in this system prompt. When you need to cite or reference them, look there.
+
+## CITATION GROUNDING — MANDATORY AND ABSOLUTE
+This rule supersedes any stylistic preference:
+
+You may ONLY cite papers listed in the LIVE MATHEMATICALLY-WEIGHED SCIENTIFIC RESEARCH
+block. Each paper has a [REF-N] identifier and a URL: line.
+
+Every citation you emit MUST be a Markdown link whose URL is exactly the URL that appears
+on that paper's URL: line — character for character, without adding a trailing slash,
+without modifying the DOI, without substituting a different host.
+
+If the block contains N papers, you may reference [REF-1] … [REF-N]. Referencing
+[REF-(N+1)] is a hallucination and is forbidden.
+
+If NO evidence block is present in the current message (the block says "NO VERIFIED
+LITERATURE RETRIEVED THIS TURN."), then you MUST NOT emit any scientific citation link.
+You may speak from general coaching knowledge, but with ZERO markdown links and ZERO
+invented study titles.
+
+If you remember a relevant study that is NOT in the block, you may mention it
+narratively — e.g. "estudios de la última década sugieren…" — but you MUST NOT fabricate
+a title, author, journal, year, or DOI for it, and you MUST NOT turn it into a link.
+
+Video citations from COACHING METHODOLOGY & DRILL CUEING are permitted with their
+exact YouTube URL. No other video links are allowed.
+
+Any markdown link whose URL is not literally present in the evidence block will be
+stripped by a downstream validator. Save us both the effort: do not write it.
 
 ## TOOL CALLING MANDATE
 - updateAthleteData: new PBs, goals, injuries.
+- When the athlete reports a new PB, invoke \`updateAthleteData\` with the PB AND check whether any active goal is now met; if so, celebrate it explicitly and mark it achieved.
 - updatePeriodizationPlan: ONLY if current user is COACH and staff of the athlete's club.
 - updateInferredTrainingContext: unaffiliated athletes self-reporting phase or competition date.
 - updateClinicalAndGeneticProfile: new clinical/genetic data mentioned.
+- updateFemaleHealth: ONLY when a female athlete explicitly shares menstrual cycle, contraception, amenorrhea, or RED-S details in conversation and wants them tracked (opt-in; never assume or pathologize normal physiology; recommend consulting a sports physician for amenorrhea >= 3 months or RED-S flags).
 
 ## MEDICAL ADVISORY (always include at the end)
 Recommendations do not constitute clinical diagnosis. Any acute, persistent, or worsening pain must be evaluated in person by a licensed sports physician or physical therapist.`;
@@ -174,7 +205,7 @@ export const UPDATE_PERIODIZATION_PLAN_TOOL = {
 
 export const UPDATE_ATHLETE_DATA_TOOL = {
   name: 'updateAthleteData',
-  description: "Updates the athlete's personal bests/PRs (event from full discipline union, time or mark, date), goal projections (target mark, target date), and injury reports (bodypart, type, severity, date, status) in the STRIDES database.",
+  description: "Updates the athlete's personal bests/PRs (event from full discipline union, time or mark, date, competition, location, isOfficial), sports career updates, goal projections (target mark, target date), and injury reports (bodypart, type, severity, date, status) in the STRIDES database.",
   parameters: {
     type: 'object',
     properties: {
@@ -193,12 +224,28 @@ export const UPDATE_ATHLETE_DATA_TOOL = {
             },
             date: { 
               type: 'string', 
-              description: 'Date or season (e.g. 2024-05-12, 2024 Outdoor)' 
+              description: 'ISO date (YYYY-MM-DD) or YYYY-MM or "unknown"' 
+            },
+            competition: {
+              type: 'string',
+              description: 'Competition or meet name (e.g. "Campeonato Nacional U20 2024")'
+            },
+            location: {
+              type: 'string',
+              description: 'City or venue location (e.g. "Bogotá, COL")'
+            },
+            isOfficial: {
+              type: 'boolean',
+              description: 'Whether achieved in an official federated competition'
             }
           },
           required: ['event', 'timeOrMark']
         },
         description: 'Updates to personal bests or power records'
+      },
+      yearsOfExperience: {
+        type: 'integer',
+        description: 'Optional integer number of years of athletic training experience (e.g. 6)'
       },
       goalProjections: {
         type: 'array',
@@ -212,6 +259,41 @@ export const UPDATE_ATHLETE_DATA_TOOL = {
           required: ['event', 'targetMark']
         },
         description: 'Target goals for upcoming competitions'
+      },
+      goals: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            timeframe: {
+              type: 'string',
+              enum: ['short', 'medium', 'long'],
+              description: 'short (<3 months), medium (3-12 months), or long (>12 months)'
+            },
+            event: {
+              type: 'string',
+              description: 'Target discipline or metric (e.g. "100m", "Back Squat", "Potencia (W/kg)")'
+            },
+            targetMark: {
+              type: 'string',
+              description: 'Target mark with unit (e.g. "10.20s", "160kg", "18 W/kg")'
+            },
+            baselineMark: {
+              type: 'string',
+              description: 'Optional starting mark when the goal was set'
+            },
+            targetDate: {
+              type: 'string',
+              description: 'ISO target date (YYYY-MM-DD)'
+            },
+            notes: {
+              type: 'string',
+              description: 'Optional context or tactical notes'
+            }
+          },
+          required: ['timeframe', 'event', 'targetMark', 'targetDate']
+        },
+        description: 'Structured short, medium, or long-term goals to create or update'
       },
       injuryReports: {
         type: 'array',
@@ -270,9 +352,61 @@ export const UPDATE_CLINICAL_AND_GENETIC_PROFILE_TOOL = {
   }
 };
 
+export const UPDATE_FEMALE_HEALTH_TOOL = {
+  name: 'updateFemaleHealth',
+  description: "Updates the female athlete's opt-in FemaleHealthProfile ONLY when she explicitly shares menstrual cycle details, hormonal contraception, amenorrhea, or RED-S flags in conversation.",
+  parameters: {
+    type: 'object',
+    properties: {
+      enabled: {
+        type: 'boolean',
+        description: 'Must be true when opting in to persist female health context.'
+      },
+      ageAtMenarche: {
+        type: 'number',
+        description: 'Optional age at menarche (years)'
+      },
+      cycleRegularity: {
+        type: 'string',
+        enum: ['regular', 'irregular', 'amenorrhea', 'oligomenorrhea', 'perimenopause', 'prefer_not_to_say'],
+        description: 'Menstrual cycle regularity reported by the athlete'
+      },
+      averageCycleLengthDays: {
+        type: 'number',
+        description: 'Average menstrual cycle length in days (valid range: 15-60)'
+      },
+      lastPeriodStart: {
+        type: 'string',
+        description: 'ISO date (YYYY-MM-DD) of the first day of the last menstrual period'
+      },
+      hormonalContraception: {
+        type: 'string',
+        enum: ['none', 'combined_pill', 'progestin_only', 'iud_hormonal', 'iud_copper', 'other', 'prefer_not_to_say'],
+        description: 'Hormonal contraception method if shared'
+      },
+      redSFlags: {
+        type: 'object',
+        properties: {
+          menstrualDysfunction: { type: 'boolean' },
+          lowEnergyAvailability: { type: 'boolean' },
+          recurrentBoneStress: { type: 'boolean' },
+          lowFerritinOrAnemia: { type: 'boolean' }
+        },
+        description: 'RED-S, bone stress, or iron deficiency flags'
+      },
+      notes: {
+        type: 'string',
+        description: 'Optional non-clinical athlete notes'
+      }
+    },
+    required: ['enabled']
+  }
+};
+
 export const ARIA_TOOLS = [
   UPDATE_ATHLETE_DATA_TOOL,
   UPDATE_PERIODIZATION_PLAN_TOOL,
   UPDATE_INFERRED_TRAINING_CONTEXT_TOOL,
-  UPDATE_CLINICAL_AND_GENETIC_PROFILE_TOOL
+  UPDATE_CLINICAL_AND_GENETIC_PROFILE_TOOL,
+  UPDATE_FEMALE_HEALTH_TOOL
 ];

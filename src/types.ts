@@ -87,12 +87,56 @@ export interface PersonalBests {
   [eventOrKey: string]: string | undefined;
 }
 
+export interface PersonalBestDetail {
+  mark: string; // "10.45s", "7.92m"
+  date: string; // ISO YYYY-MM-DD, or "unknown"
+  competition?: string; // "Campeonato Nacional U20 2024"
+  location?: string; // "Bogotá, COL"
+  isOfficial?: boolean; // federated vs test
+  source?: 'manual' | 'aria_extraction';
+}
+
 export interface Anthropometrics {
   heightCm: number;
   weightKg: number;
   inseamCm?: number | null;
   age: number;
   sex?: 'MALE' | 'FEMALE' | string;
+}
+
+export interface BodyMeasurements {
+  // Non-bilateral (single values, cm)
+  neckCm?: number;
+  shoulderWidthCm?: number;
+  chestCm?: number;
+  waistCm?: number;
+  hipsCm?: number;
+  armSpanCm?: number;
+  // Bilateral (left/right)
+  bicepsCm?: { left?: number; right?: number };
+  forearmCm?: { left?: number; right?: number };
+  wristCm?: { left?: number; right?: number };
+  thighCm?: { left?: number; right?: number };
+  calfCm?: { left?: number; right?: number };
+  ankleCm?: { left?: number; right?: number };
+  handLengthCm?: { left?: number; right?: number };
+  footLengthCm?: { left?: number; right?: number };
+  femurLengthCm?: { left?: number; right?: number };
+  tibiaLengthCm?: { left?: number; right?: number };
+  updatedAt?: string;
+}
+
+export interface BodyComposition {
+  bodyFatPercent?: number;        // manual input, no formula
+  boneMassKg?: number;            // manual input (DEXA / BIA)
+  muscleMassKg?: number;          // manual input (BIA)
+  bmrKcal?: number;               // editable override of computed value
+  tdeeKcal?: number;              // editable override of computed value
+  activityFactor?: number;        // default 1.55 if absent
+  vo2maxMlKgMin?: number;
+  lactateThresholdMmolL?: number;
+  notes?: string;
+  updatedAt?: string;
 }
 
 export interface PowerRecord {
@@ -114,6 +158,39 @@ export interface GoalProjection {
   event: TrackDiscipline | string;
   targetMark: string;
   targetDate: string;
+}
+
+export type GoalTimeframe = 'short' | 'medium' | 'long';
+
+export type GoalStatus = 'active' | 'achieved' | 'missed' | 'paused';
+
+export type GoalProgressSource =
+  | 'manual'
+  | 'auto_from_pb'
+  | 'auto_from_training';
+
+export interface GoalMilestone {
+  date: string;
+  mark: string;
+  achieved: boolean;
+}
+
+export interface Goal {
+  id: string;
+  timeframe: GoalTimeframe;
+  event: string; // "100m", "Back Squat", "Potencia (W/kg)"
+  targetMark: string; // "10.20s", "160kg", "18 W/kg"
+  currentMark?: string;
+  baselineMark?: string;
+  targetDate: string; // ISO
+  createdAt: string;
+  updatedAt?: string;
+  status: GoalStatus;
+  progressPct?: number; // 0-100 (computed)
+  progressSource?: GoalProgressSource;
+  milestones?: GoalMilestone[];
+  notes?: string;
+  createdBy: 'athlete' | 'coach' | 'aria';
 }
 
 export interface ChatThread {
@@ -269,6 +346,46 @@ export interface GeneticPredisposition {
   notes?: string;
 }
 
+export type CyclePhase = 'menstrual' | 'follicular' | 'ovulatory' | 'luteal' | 'unknown';
+export type PrivacyMode = 'private' | 'club_shared' | 'anonymized_for_research';
+
+export interface FemaleHealthProfile {
+  enabled: boolean; // opt-in explicit flag; undefined or false = zero prompt injection
+  consentToCoachView: boolean; // default false; share with club staff only with explicit consent
+  privacyMode: PrivacyMode; // default 'private'
+
+  // Minimal cycle tracking (v1)
+  ageAtMenarche?: number;
+  cycleRegularity?:
+    | 'regular'
+    | 'irregular'
+    | 'amenorrhea'
+    | 'oligomenorrhea'
+    | 'perimenopause'
+    | 'prefer_not_to_say';
+  averageCycleLengthDays?: number; // default 28, validated [15, 60]
+  lastPeriodStart?: string; // ISO YYYY-MM-DD
+  hormonalContraception?:
+    | 'none'
+    | 'combined_pill'
+    | 'progestin_only'
+    | 'iud_hormonal'
+    | 'iud_copper'
+    | 'other'
+    | 'prefer_not_to_say';
+
+  // RED-S / Bone health / Iron flags
+  redSFlags?: {
+    menstrualDysfunction?: boolean;
+    lowEnergyAvailability?: boolean;
+    recurrentBoneStress?: boolean;
+    lowFerritinOrAnemia?: boolean;
+  };
+  lastMedicalCheckDate?: string;
+  notes?: string;
+  updatedAt: string;
+}
+
 export interface AthleteProfile {
   id: string; // Firebase Auth UID
   email: string;
@@ -280,6 +397,12 @@ export interface AthleteProfile {
   anthropometrics: Anthropometrics;
   targetEvents: (TrackDiscipline | string)[];
   personalBests: PersonalBests;
+  personalBestDetails?: Record<string, PersonalBestDetail>;
+  yearsOfExperience?: number; // optional, integer (e.g. 6 = 6 years)
+  goals?: Goal[];
+  femaleHealth?: FemaleHealthProfile;
+  bodyComposition?: BodyComposition;
+  bodyMeasurements?: BodyMeasurements;
   powerRecords: PowerRecord[];
   activeInjuries: string[];
   injuryHistory?: DetailedInjuryReport[];

@@ -11,6 +11,9 @@ import * as XLSX from "xlsx";
 import { 
   fetchAllScientificLiteratureRaw, 
   weighScientificLiterature,
+  memoryCache,
+  resolveScienceBucketKey,
+  warmScienceBucketCache,
   LONGEVITY_SKELETAL_QUERIES,
   PERFORMANCE_QUERIES
 } from "./src/services/scienceRetrievalService";
@@ -36,7 +39,22 @@ import {
   calculatePeriodizationContext,
   formatPeriodizationPromptContext
 } from "./src/services/periodizationService";
-import { AthleteProfile, AthletePeriodizationPlan, CompetitionCalendar, InferredTrainingContext } from "./src/types";
+import { AthleteProfile, AthletePeriodizationPlan, CompetitionCalendar, InferredTrainingContext, Goal, FemaleHealthProfile } from "./src/types";
+import {
+  computeProgress,
+  checkAutoAchievement,
+  resolveCurrentMarkForGoal
+} from "./src/services/goalsService";
+import {
+  shouldShowPromptBlock,
+  formatForPrompt as formatFemaleHealthForPrompt,
+  getConditionalRetrievalQueries,
+  isValidCycleLength
+} from "./src/services/femaleHealthService";
+import {
+  formatBodyComposition,
+  formatBodyMeasurements
+} from "./src/lib/bodyCompositionCalc";
 import { uploadToCloudinary, destroyFromCloudinary } from "./src/services/cloudinaryService";
 import { sessionCache } from "./src/services/sessionCacheService";
 import appletConfig from "./firebase-applet-config.json";
@@ -56,11 +74,30 @@ import {
 import { 
   normalizeProfile
 } from "./src/lib/normalizeProfile";
+import {
+  assertEncryptionConfigured,
+  decryptField,
+  decryptProfileFields,
+  encryptField,
+  isEncrypted
+} from "./src/services/pqcEncryption";
 
 dotenv.config();
 
 // Default LLM first chunk timeout to 60000ms (60 seconds)
 process.env.LLM_FIRST_CHUNK_TIMEOUT_MS = process.env.LLM_FIRST_CHUNK_TIMEOUT_MS || "60000";
+
+// Tracks whether the most recent evidence resolution returned >=1 verified paper
+let lastRetrievalHadEvidence = false;
+
+function normalizeCitationUrl(rawUrl: string): string {
+  return (rawUrl || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^(dx\.)?doi\.org\//, '')
+    .replace(/\/+$/, '');
+}
 
 // Firebase Admin SDK Initialization (server-side authoritative access)
 const firebaseProjectId = process.env.VITE_FIREBASE_PROJECT_ID || appletConfig.projectId;
@@ -76,10 +113,58 @@ try {
   } else {
     adminApp = getAdminApp();
   }
-  adminDb = getAdminFirestore(adminApp);
+  const configuredDbId = (appletConfig as any).firestoreDatabaseId;
+  adminDb = configuredDbId
+    ? getAdminFirestore(adminApp, configuredDbId)
+    : getAdminFirestore(adminApp);
   adminAuth = getAdminAuth(adminApp);
 } catch (adminErr) {
   console.warn("[Firebase-Admin] Initialization warning:", adminErr);
+}
+
+/**
+ * Recalculates active goal auto-achievements and persists updated goals to Firestore.
+ * Debounced per invocation with max 2 write attempts; never throws into chat flow.
+ */
+async function recalcAndPersistGoals(
+  athleteId: string,
+  athleteProfile: AthleteProfile,
+  mergedGoals?: Goal[]
+): Promise<void> {
+  try {
+    const profileSnapshot: AthleteProfile = mergedGoals
+      ? { ...athleteProfile, goals: mergedGoals }
+      : athleteProfile;
+
+    const { achievedIds, updatedGoals } = checkAutoAchievement(profileSnapshot);
+    const shouldPersist = achievedIds.length > 0 || Boolean(mergedGoals);
+
+    if (!shouldPersist || !adminDb) {
+      return;
+    }
+
+    if (achievedIds.length > 0) {
+      console.log(`[Goals] Auto-achieved ${achievedIds.length} goal(s) for ${athleteId}: ${achievedIds.join(', ')}`);
+    }
+
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await adminDb.collection('users').doc(athleteId).set(
+          { goals: encryptField(updatedGoals) },
+          { merge: true }
+        );
+        return;
+      } catch (writeErr: any) {
+        lastErr = writeErr;
+      }
+    }
+    if (lastErr) {
+      console.warn(`[Goals] Could not persist goals via adminDb for ${athleteId}:`, lastErr?.message || lastErr);
+    }
+  } catch (err: any) {
+    console.warn(`[Goals] Non-fatal error inside recalcAndPersistGoals:`, err?.message || err);
+  }
 }
 
 // Server-authoritative Inferred Training Context storage (bypassing client firestore rules)
@@ -122,9 +207,12 @@ async function extractDocumentWithGemini(
   base64Data: string,
   signal?: AbortSignal
 ): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || process.env.LLM_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   if (!apiKey) {
-    throw new Error("Clave de Gemini API no configurada para extracción de documentos");
+    throw new Error(
+      "GEMINI_API_KEY is not configured. Multimodal extraction (scanned PDFs, images) " +
+      "requires a real Google AI Studio key. Do NOT reuse LLM_API_KEY (DeepSeek/TokenHarbor)."
+    );
   }
 
   // Strip data URI prefix if present to ensure pure base64
@@ -165,22 +253,30 @@ REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
     }
   ];
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-1.5-flash',
-      contents,
-      config: { temperature: 0.1 }
-    });
-    return response.text?.trim() || '';
-  } catch (err: any) {
-    // If gemini-1.5-flash fails or is unavailable, fall back to gemini-2.5-flash
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents,
-      config: { temperature: 0.1 }
-    });
-    return response.text?.trim() || '';
-  }
+      // gemini-1.5-flash was retired at the end of 2025; use 2.5-flash
+      let timeoutId: NodeJS.Timeout | null = null;
+      let abortListener: (() => void) | null = null;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('Gemini extraction timeout (15s)')), 15000);
+        if (signal) {
+          abortListener = () => reject(new Error('Gemini extraction aborted by client'));
+          signal.addEventListener('abort', abortListener, { once: true });
+        }
+      });
+      try {
+        const response: any = await Promise.race([
+          ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents,
+            config: { temperature: 0.1 }
+          }),
+          timeoutPromise
+        ]);
+        return response?.text?.trim() || '';
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (signal && abortListener) signal.removeEventListener('abort', abortListener);
+      }
 }
 
 /**
@@ -232,8 +328,8 @@ ${textToSummarize}
 Produce a dense, structured Memory Block in Spanish capturing all critical context. Keep it under 200 words.`;
 
     let newSummary = existingSummary;
-    const MAX_SUMMARY_RETRIES = 2;
-    const SUMMARY_TIMEOUT_MS = 45000; // Strictly 45 seconds to give background summarization ample time
+    const MAX_SUMMARY_RETRIES = 1;
+    const SUMMARY_TIMEOUT_MS = 7000;
 
     for (let attempt = 0; attempt < MAX_SUMMARY_RETRIES; attempt++) {
       const timeoutController = new AbortController();
@@ -472,6 +568,10 @@ const apiKey = process.env.LLM_API_KEY;
 if (!apiKey) {
   throw new Error("FATAL: LLM_API_KEY environment variable is missing.");
 }
+const encryptionStatus = assertEncryptionConfigured();
+console.log(
+  `[Encryption] Active key version: v${encryptionStatus.activeVersion} | Available versions: ${encryptionStatus.availableVersions.map(v => `v${v}`).join(', ')}`
+);
 
 // Server-side signed Cloudinary upload endpoint with graceful fallback
 app.post("/api/upload", async (req, res) => {
@@ -566,6 +666,33 @@ app.get("/api/aria/health", (req, res) => {
   });
 });
 
+app.post('/api/encrypt-batch', authMiddleware, async (req, res) => {
+  const { plaintextMap } = req.body;
+  if (!plaintextMap || typeof plaintextMap !== 'object' || Array.isArray(plaintextMap)) {
+    return res.status(400).json({ error: 'Missing plaintextMap' });
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(plaintextMap)) {
+    if (v === undefined) continue;
+    out[k] = typeof v === 'string' && isEncrypted(v) ? v : encryptField(v);
+  }
+  res.json({ ciphertextMap: out });
+});
+
+app.post('/api/decrypt-batch', authMiddleware, async (req, res) => {
+  const { ciphertextMap } = req.body;
+  if (!ciphertextMap || typeof ciphertextMap !== 'object' || Array.isArray(ciphertextMap)) {
+    return res.status(400).json({ error: 'Missing ciphertextMap' });
+  }
+  const out: Record<string, unknown> = {};
+  const errors: string[] = [];
+  for (const [k, v] of Object.entries(ciphertextMap)) {
+    try { out[k] = decryptField(v as string); }
+    catch { errors.push(k); out[k] = v; }
+  }
+  res.json({ plaintextMap: out, errors });
+});
+
 app.post(["/api/chat", "/api/aria"], async (req, res) => {
   let isAborted = false;
   const requestAbortController = new AbortController();
@@ -641,6 +768,16 @@ app.post(["/api/chat", "/api/aria"], async (req, res) => {
       (res as any).flushHeaders();
     }
     res.write(`: open\n\n`);
+
+    // Heartbeat: keeps the connection alive during the pre-stream phase
+    // (rolling summary, evidence retrieval, PDF processing).
+    let firstChunkSent = false;
+    const heartbeatId = setInterval(() => {
+      if (!res.writableEnded && !isAborted) {
+        try { res.write(`: ping ${Date.now()}\n\n`); } catch {}
+      }
+    }, 10000);
+    res.on('close', () => clearInterval(heartbeatId));
 
     // Periodization Plan & Competition Calendar Real-Time Calculation
     const isClubAffiliated = Boolean(athleteProfile.clubId && typeof athleteProfile.clubId === 'string' && athleteProfile.clubId.trim().length > 0);
@@ -736,51 +873,198 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
     let coachingMedia: any[] = [];
 
     try {
-      let raceTimeoutId: NodeJS.Timeout | null = null;
-      const timeoutPromise = new Promise<{ timeout: true }>((resolve) => {
-        raceTimeoutId = setTimeout(() => resolve({ timeout: true as const }), 3500);
-      });
+      const normalizedFullQuery = scientificSearchQuery.trim().replace(/\s+/g, '_').toLowerCase();
+      const fullKey = `science_cache_${normalizedFullQuery}`;
+      const bucketKey = resolveScienceBucketKey(primaryEvent);
+      const CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
+      const retrievalTimeoutMs = Number(process.env.EVIDENCE_RETRIEVAL_TIMEOUT_MS) || 6000;
 
-      const fetchEvidencePromise = Promise.all([
-        fetchAllScientificLiteratureRaw(scientificSearchQuery),
-        fetchCoachingMediaMethodology(`${primaryEvent} drill cueing`)
-      ]).then(([scientificRaw, media]) => {
-        if (raceTimeoutId) clearTimeout(raceTimeoutId);
-        return { timeout: false as const, scientificRaw, media };
-      });
+      const cachedFull = memoryCache.get(fullKey);
+      const fullIsFresh = Boolean(cachedFull && (Date.now() - cachedFull.timestamp < CACHE_TTL_MS));
 
-      const raceResult = await Promise.race([fetchEvidencePromise, timeoutPromise]);
+      if (fullIsFresh && cachedFull) {
+        // Fast path: 0ms
+        filteredLiterature = weighScientificLiterature(cachedFull.data);
+        coachingMedia = sessionCache.get(`baseline_${primaryEvent}_media`) || [];
+        sessionCache.set(fullKey, cachedFull.data);
+        sessionCache.set(bucketKey, cachedFull.data);
+        console.log(`[EvidencePipeline] Cache hit (fresh): ${filteredLiterature.length} papers, 0ms`);
 
-      if (isAborted) {
-        console.log("[ARIA Pipeline] Aborted during evidence retrieval. Exiting.");
-        return;
-      }
+        // In parallel, fire-and-forget refresh on bucketKey
+        Promise.all([
+          fetchAllScientificLiteratureRaw(`${primaryEvent} sprint kinematics mechanics force`),
+          fetchCoachingMediaMethodology(`${primaryEvent} drill cueing`)
+        ]).then(([bucketPapers]) => {
+          if (bucketPapers && bucketPapers.length > 0) {
+            memoryCache.set(bucketKey, { timestamp: Date.now(), data: bucketPapers });
+            sessionCache.set(bucketKey, bucketPapers);
+          }
+        }).catch(() => {});
+      } else if (cachedFull) {
+        // Stale full cache hit: use immediately (never block), refresh in background
+        filteredLiterature = weighScientificLiterature(cachedFull.data);
+        coachingMedia = sessionCache.get(`baseline_${primaryEvent}_media`) || [];
+        sessionCache.set(fullKey, cachedFull.data);
+        console.log(`[EvidencePipeline] Cache hit (stale): ${filteredLiterature.length} papers, 0ms — refreshing in background`);
 
-      if (raceResult.timeout === true) {
-        console.warn(`[EvidencePipeline] 6-second evidence retrieval timeout reached. Proceeding without citations to prioritize response latency.`);
+        Promise.all([
+          fetchAllScientificLiteratureRaw(scientificSearchQuery),
+          fetchCoachingMediaMethodology(`${primaryEvent} drill cueing`)
+        ]).then(([freshPapers]) => {
+          if (freshPapers && freshPapers.length > 0) {
+            const now = Date.now();
+            memoryCache.set(fullKey, { timestamp: now, data: freshPapers });
+            memoryCache.set(bucketKey, { timestamp: now, data: freshPapers });
+            sessionCache.set(fullKey, freshPapers);
+            sessionCache.set(bucketKey, freshPapers);
+          }
+        }).catch(() => {});
       } else {
-        coachingMedia = raceResult.media || [];
-        filteredLiterature = weighScientificLiterature(raceResult.scientificRaw || []);
-        console.log(`[EvidencePipeline] Retrieved ${raceResult.scientificRaw?.length || 0} raw papers, ${filteredLiterature.length} passed quality gate in ${Date.now() - retrievalStart}ms`);
+        // Cold path: race the 9-API fan-out against EVIDENCE_RETRIEVAL_TIMEOUT_MS (default 6000ms)
+        let raceTimeoutId: NodeJS.Timeout | null = null;
+        const timeoutPromise = new Promise<{ timeout: true }>((resolve) => {
+          raceTimeoutId = setTimeout(() => resolve({ timeout: true as const }), retrievalTimeoutMs);
+        });
+        const fetchEvidencePromise = Promise.all([
+          fetchAllScientificLiteratureRaw(scientificSearchQuery),
+          fetchCoachingMediaMethodology(`${primaryEvent} drill cueing`)
+        ]).then(([scientificRaw, media]) => {
+          if (raceTimeoutId) clearTimeout(raceTimeoutId);
+          return { timeout: false as const, scientificRaw, media };
+        });
+        const raceResult = await Promise.race([fetchEvidencePromise, timeoutPromise]);
+
+        if (raceResult.timeout === true) {
+          const staleFull = sessionCache.getStale<any[]>(fullKey);
+          const staleBucket = !staleFull ? sessionCache.getStale<any[]>(bucketKey) : null;
+          const fallbackRaw = staleFull || staleBucket || [];
+
+          if (fallbackRaw.length > 0) {
+            filteredLiterature = weighScientificLiterature(fallbackRaw);
+            console.warn(`[EvidencePipeline] Retrieval timeout (${retrievalTimeoutMs}ms) — serving ${filteredLiterature.length} papers from ${staleFull ? `stale fullKey (${fullKey})` : `stale bucketKey (${bucketKey})`}.`);
+          } else {
+            filteredLiterature = [];
+            console.warn(`[EvidencePipeline] Retrieval timeout and no stale cache — responding without citations.`);
+          }
+
+          coachingMedia = sessionCache.get(`baseline_${primaryEvent}_media`) || [];
+
+          fetchEvidencePromise.then((r) => {
+            if (!r.timeout && Array.isArray(r.scientificRaw) && r.scientificRaw.length > 0) {
+              const now = Date.now();
+              memoryCache.set(fullKey, { timestamp: now, data: r.scientificRaw });
+              memoryCache.set(bucketKey, { timestamp: now, data: r.scientificRaw });
+              sessionCache.set(fullKey, r.scientificRaw);
+              sessionCache.set(bucketKey, r.scientificRaw);
+              console.log(`[EvidencePipeline] Background warm done: ${r.scientificRaw.length} papers cached.`);
+            }
+          }).catch(() => {});
+        } else {
+          coachingMedia = raceResult.media || [];
+          const rawPapers = raceResult.scientificRaw || [];
+          filteredLiterature = weighScientificLiterature(rawPapers);
+
+          if (rawPapers.length > 0) {
+            const now = Date.now();
+            memoryCache.set(fullKey, { timestamp: now, data: rawPapers });
+            memoryCache.set(bucketKey, { timestamp: now, data: rawPapers });
+            sessionCache.set(fullKey, rawPapers);
+            sessionCache.set(bucketKey, rawPapers);
+          }
+
+          console.log(`[EvidencePipeline] Cold path: ${rawPapers.length} papers, ${filteredLiterature.length} passed gate.`);
+        }
       }
     } catch (evErr) {
-      console.warn("[EvidencePipeline] Retrieval error, continuing without live research citations:", evErr);
+      console.warn("[EvidencePipeline] Non-fatal:", evErr);
+      filteredLiterature = [];
+      coachingMedia = [];
     }
 
+    // 1b. Conditional Female Health Evidence Retrieval (strictly opt-in & non-male)
+    const isFemaleHealthOptIn =
+      athleteProfile.anthropometrics?.sex !== 'MALE' &&
+      shouldShowPromptBlock(athleteProfile.femaleHealth);
+
+    if (isFemaleHealthOptIn) {
+      try {
+        const femaleQueries = getConditionalRetrievalQueries(athleteProfile.femaleHealth);
+        const femaleCacheKey = `female_health_sci_${femaleQueries.map((q) => q.query).join('|').replace(/[^a-z0-9]+/gi, '_').slice(0, 70)}`;
+        const FEMALE_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
+        const cachedFemale = memoryCache.get(femaleCacheKey);
+        const femaleFresh = Boolean(cachedFemale && (Date.now() - cachedFemale.timestamp < FEMALE_CACHE_TTL_MS));
+
+        if (!femaleFresh && femaleQueries.length > 0) {
+          Promise.all(femaleQueries.map((q) => fetchAllScientificLiteratureRaw(q.query)))
+            .then((batches) => {
+              const combined = batches.flat();
+              if (combined.length > 0) {
+                memoryCache.set(femaleCacheKey, { timestamp: Date.now(), data: combined });
+                sessionCache.set(femaleCacheKey, combined);
+              }
+            })
+            .catch(() => {});
+        }
+
+        const femaleKeywords = [
+          'ciclo', 'menstrua', 'regla', 'ovula', 'lútea', 'lutea', 'folicular',
+          'anticoncept', 'red-s', 'amenorrea', 'densidad ósea', 'densidad osea',
+          'hueso', 'acl', 'ligamento'
+        ];
+        const queryMentionsFemaleTopic = femaleKeywords.some((kw) => cleanQ.includes(kw));
+
+        if (queryMentionsFemaleTopic && femaleQueries.length > 0) {
+          let femaleRaw: any[] = cachedFemale?.data || sessionCache.getStale<any[]>(femaleCacheKey) || [];
+          if (femaleRaw.length === 0) {
+            const firstFemaleQuery = femaleQueries[0];
+            femaleRaw = await Promise.race([
+              fetchAllScientificLiteratureRaw(firstFemaleQuery.query),
+              new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 3500))
+            ]);
+            if (femaleRaw.length > 0) {
+              memoryCache.set(femaleCacheKey, { timestamp: Date.now(), data: femaleRaw });
+              sessionCache.set(femaleCacheKey, femaleRaw);
+            }
+          }
+          if (femaleRaw.length > 0) {
+            const weighedFemale = weighScientificLiterature(femaleRaw).slice(0, 3);
+            const seenUrls = new Set(
+              filteredLiterature.map((d) => normalizeCitationUrl(d.url || (d.doi ? `https://doi.org/${d.doi}` : '') || d.title))
+            );
+            for (const fDoc of weighedFemale) {
+              const key = normalizeCitationUrl(fDoc.url || (fDoc.doi ? `https://doi.org/${fDoc.doi}` : '') || fDoc.title);
+              if (!seenUrls.has(key)) {
+                seenUrls.add(key);
+                filteredLiterature.push(fDoc);
+              }
+            }
+          }
+        }
+      } catch (fhEvErr) {
+        console.warn("[FemaleHealth Retrieval] Non-fatal:", fhEvErr);
+      }
+    }
+
+    lastRetrievalHadEvidence = filteredLiterature.length > 0;
     const retrievalLatencyMs = Date.now() - retrievalStart;
 
-    // 2. Format verified peer-reviewed literature
-    // If literature is found, include real citations with direct links.
-    // If no verified literature met threshold, omit the section entirely — NEVER a fake placeholder string!
+    // 2. Format verified peer-reviewed literature with numbered [REF-N] identifiers
+    const evidenceUrlSet = new Set<string>();
     const verifiedLiteratureText = filteredLiterature.length > 0 
-      ? filteredLiterature.map(doc => {
+      ? filteredLiterature.map((doc, idx) => {
+          const i = idx + 1;
           const doiUrl = doc.doi ? (doc.doi.startsWith('http') ? doc.doi : `https://doi.org/${doc.doi}`) : '';
           const resolvedUrl = doc.url || doiUrl || '';
-          const domainTag = doc.domain ? `[Domain: ${doc.domain}] ` : '[Domain: performance] ';
-          const mdLink = resolvedUrl ? `[${doc.title} (${doc.year})](${resolvedUrl})` : `${doc.title} (${doc.year})`;
-          return `[${doc.source}] ${domainTag}${doc.belowThreshold ? '[Below-Threshold, Best Available] ' : ''}${doc.title} (${doc.year}) | Link: ${resolvedUrl || 'N/A'} | Markdown Link: ${mdLink} | Score: ${doc.score}`;
+          const domainTag = doc.domain || 'performance';
+          if (doc.belowThreshold) {
+            console.log(`[EvidencePipeline] [Internal] [REF-${i}] marked Below-Threshold, Best Available (score=${doc.score}): ${doc.title}`);
+          }
+          if (resolvedUrl) evidenceUrlSet.add(normalizeCitationUrl(resolvedUrl));
+          if (doiUrl) evidenceUrlSet.add(normalizeCitationUrl(doiUrl));
+          const doiPart = doc.doi ? ` | DOI: ${doc.doi}` : '';
+          return `[REF-${i}] [${doc.source}] [Domain: ${domainTag}] ${doc.title} (${doc.year}) | URL: ${resolvedUrl || 'N/A'}${doiPart}`;
         }).join("\n")
-      : "";
+      : "NO VERIFIED LITERATURE RETRIEVED THIS TURN.";
 
     // 3. Format coaching media methodology
     const coachingMediaText = coachingMedia.length > 0
@@ -841,12 +1125,8 @@ ${(athleteProfile.geneticPredispositions || []).map((g: any) => `- ${g.trait}${g
     const personalRecordsText = `ATHLETE STRENGTH 1RMs / PERSONAL RECORDS (LOAD PRESCRIPTION BASE):
 ${personalRecords1RMs}`;
 
-    const literatureSection = verifiedLiteratureText 
-      ? `\nLIVE MATHEMATICALLY-WEIGHED SCIENTIFIC RESEARCH (WITH DOMAIN TAGS: performance | longevity | skeletal):\n${verifiedLiteratureText}\n` 
-      : '';
-    const coachingSection = coachingMediaText 
-      ? `\nCOACHING METHODOLOGY & DRILL CUEING (VERIFIED VIDEO URLS - METHODOLOGY ONLY):\n${coachingMediaText}\n` 
-      : '';
+    const literatureSection = `\nLIVE MATHEMATICALLY-WEIGHED SCIENTIFIC RESEARCH (WITH DOMAIN TAGS: performance | longevity | skeletal):\n${verifiedLiteratureText}\n`;
+    const coachingSection = `\nCOACHING METHODOLOGY & DRILL CUEING (VERIFIED VIDEO URLS - METHODOLOGY ONLY):\n${coachingMediaText || 'NO VERIFIED COACHING MEDIA RETRIEVED THIS TURN.'}\n`;
 
     // 10. Temporal Dynamic Date Anchor & Static Context Blob
     const currentDate = new Date();
@@ -868,14 +1148,77 @@ ${personalRecords1RMs}`;
 3. Pregunta proactivamente al usuario si requiere estrictamente los últimos 3 años o un margen más amplio según su investigación.
 4. Cita siempre fuentes con enlaces Markdown clickeables: [Título del Estudio (Año)](URL).`;
 
+    const personalBestDetailsText = athleteProfile.personalBestDetails && Object.keys(athleteProfile.personalBestDetails).length > 0
+      ? Object.entries(athleteProfile.personalBestDetails)
+          .filter(([, v]) => v && v.mark)
+          .map(([k, v]) => `- ${k}: ${v.mark} on ${v.date || 'unknown'}${v.competition ? ` (${v.competition})` : ''}${v.location ? ` [${v.location}]` : ''}${v.isOfficial ? ' (official)' : ''}`)
+          .join('\n')
+      : 'None recorded with metadata.';
+
+    const personalBestsWithDatesText = `ATHLETE PERSONAL BESTS WITH DATES & COMPETITIONS:
+${personalBestDetailsText}`;
+
+    const athleteExperienceText = `ATHLETE EXPERIENCE:
+${athleteProfile.yearsOfExperience !== undefined
+    ? `Años de experiencia deportiva: ${athleteProfile.yearsOfExperience}`
+    : 'Años de experiencia deportiva: no especificado'}`;
+
+    const allGoals = Array.isArray(athleteProfile.goals) ? athleteProfile.goals : [];
+    const activeGoals = allGoals.filter((g) => g && g.status === 'active');
+    const achievedGoals = allGoals.filter((g) => g && g.status === 'achieved');
+
+    const activeGoalsLines = activeGoals.length > 0
+      ? activeGoals.map((g) => {
+          const snap = computeProgress(g, athleteProfile);
+          return `[${g.timeframe.toUpperCase()}] ${g.event}: target ${g.targetMark} by ${g.targetDate} | current ${snap.currentMark || 'unknown'} | progress ${snap.progressPct}% | ${snap.onTrack} | ${snap.daysRemaining}d remaining`;
+        }).join('\n')
+      : 'None defined.';
+
+    const recentAchievementsLine = achievedGoals.length > 0
+      ? `\nRecent achievements: ${achievedGoals.slice(0, 5).map((g) => `${g.event} (${g.targetMark})`).join(', ')}`
+      : '';
+
+    const goalsSection = `ATHLETE ACTIVE GOALS (with computed progress):
+${activeGoalsLines}${recentAchievementsLine}`;
+
+    // Opt-in Female Health Context: ONLY inject when explicitly enabled AND not a male profile
+    const isFemalePromptAllowed =
+      athleteProfile.anthropometrics?.sex !== 'MALE' &&
+      shouldShowPromptBlock(athleteProfile.femaleHealth);
+    const femaleHealthFormatted = isFemalePromptAllowed
+      ? formatFemaleHealthForPrompt(athleteProfile.femaleHealth)
+      : '';
+    const femaleHealthSection = femaleHealthFormatted
+      ? `\nFEMALE HEALTH CONTEXT (opt-in):\n${femaleHealthFormatted}\n`
+      : '';
+
+    const promptProfileSnapshot: Record<string, any> = { ...athleteProfile };
+    if (!isFemalePromptAllowed) {
+      delete promptProfileSnapshot.femaleHealth;
+    }
+
+const bodyCompositionText = `ATHLETE BODY COMPOSITION (optional, athlete-provided):
+${formatBodyComposition(athleteProfile.bodyComposition, athleteProfile.anthropometrics)}
+
+ATHLETE BODY MEASUREMENTS (optional, athlete-provided):
+${formatBodyMeasurements(athleteProfile.bodyMeasurements)}`;
+
     const staticContextBlob = `${temporalContextText}
 
 ATHLETE FIREBASE PROFILE:
-${JSON.stringify(athleteProfile, null, 2)}
+${JSON.stringify(promptProfileSnapshot, null, 2)}
 
 ${clinicalGeneticText}
 
 ${personalRecordsText}
+
+${personalBestsWithDatesText}
+
+${athleteExperienceText}
+
+${goalsSection}${femaleHealthSection ? `\n${femaleHealthSection}` : ''}
+
+${bodyCompositionText}
 
 ${pastFactsText}
 
@@ -906,8 +1249,30 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
       ? activeThreadId
       : athleteId;
 
-    // Apply Rolling Summary strategy: summarizes earlier turns when history reaches 10 messages
-    const { accumulatedSummary, recentMessages } = await processRollingSummary(threadKey, historicalTurns);
+    let accumulatedSummary = rollingSummaryStore.get(threadKey) || '';
+    let recentMessages = historicalTurns;
+    if (historicalTurns.length >= 10) {
+      if (!accumulatedSummary) {
+        // Cold cache: cap blocking at 6s
+        try {
+          const summaryPromise = processRollingSummary(threadKey, historicalTurns);
+          const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000));
+          const result = await Promise.race([summaryPromise, timeoutPromise]);
+          if (result) {
+            accumulatedSummary = result.accumulatedSummary;
+            recentMessages = result.recentMessages;
+          } else {
+            recentMessages = historicalTurns.slice(-10);
+          }
+        } catch {
+          recentMessages = historicalTurns.slice(-10);
+        }
+      } else {
+        // Warm cache: use cached summary, refresh in background
+        recentMessages = historicalTurns.slice(-6);
+        processRollingSummary(threadKey, historicalTurns).catch(() => {});
+      }
+    }
 
     const llmMessages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = [];
 
@@ -1054,22 +1419,44 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
         if (mime === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf')) {
           if (base64) {
             hasMedicalExam = true;
+            let pdfText = '';
+            let usedMethod = '';
+
+            // Tier 1: pdf-parse (text layer, ~200-500ms, no external API)
             try {
-              console.log(`[Multimodal PDF] Processing "${fileName}" with Google Gen AI SDK (@google/genai)...`);
-              const extractedPdfText = await extractDocumentWithGemini(fileName, mime, base64);
-              if (extractedPdfText && extractedPdfText.trim().length > 0) {
-                extractedFilesText += `\n\n[DOCUMENTO PDF ADJUNTO ANALIZADO POR IA MULTIMODAL: "${fileName}"]\n${extractedPdfText}`;
-                parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: extractedPdfText.length, format: 'gemini_multimodal_pdf' });
-                console.log(`[Multimodal PDF] Successfully extracted ${extractedPdfText.length} chars from "${fileName}".`);
-              } else {
-                extractedFilesText += `\n\n[Documento PDF: ${fileName}]: Documento recibido y analizado pero no contiene datos biométricos legibles.`;
-                parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'pdf_empty' });
+              const pdfBuffer = Buffer.from(base64, 'base64');
+              const pdfParseModule: any = await import('pdf-parse');
+              const pdfParse = pdfParseModule.default || pdfParseModule;
+              const parsed = await Promise.race([
+                pdfParse(pdfBuffer),
+                new Promise<never>((_, reject) =>
+                  setTimeout(() => reject(new Error('pdf-parse timeout (4s)')), 4000)
+                )
+              ]);
+              pdfText = ((parsed as any).text || '').trim();
+              if (pdfText.length > 50) usedMethod = 'pdf-parse';
+            } catch (parseErr: any) {
+              console.warn(`[PDF] pdf-parse failed for "${fileName}": ${parseErr.message}`);
+            }
+
+            // Tier 2: Gemini multimodal (only if pdf-parse returned empty → scanned PDF)
+            if (!pdfText || pdfText.length < 50) {
+              try {
+                console.log(`[PDF] Falling back to Gemini multimodal for "${fileName}"`);
+                pdfText = await extractDocumentWithGemini(fileName, mime, base64, requestAbortController.signal);
+                if (pdfText && pdfText.trim().length > 50) usedMethod = 'gemini-multimodal';
+              } catch (gemErr: any) {
+                console.warn(`[PDF] Gemini multimodal failed for "${fileName}": ${gemErr.message}`);
               }
-            } catch (pdfErr: any) {
-              console.warn(`[Multimodal PDF] Gemini analysis failed for ${fileName}:`, pdfErr.message || pdfErr);
-              // Gracefully reject the file with a clear message, DO NOT crash the server
-              extractedFilesText += `\n\n[Documento PDF: ${fileName}]: El documento fue recibido en el servidor pero la extracción visual de PDFs falló (${pdfErr.message || 'error de proveedor'}). Puedes subir una captura de pantalla (.png/.jpg) del reporte o gráficas para lectura inmediata.`;
-              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'pdf_extraction_fallback' });
+            }
+
+            if (pdfText && pdfText.trim().length > 0) {
+              extractedFilesText += `\n\n[DOCUMENTO PDF ADJUNTO: "${fileName}" — extracted via ${usedMethod}]\n${pdfText}`;
+              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: pdfText.length, format: usedMethod });
+              console.log(`[PDF] OK "${fileName}" — ${pdfText.length} chars via ${usedMethod}`);
+            } else {
+              extractedFilesText += `\n\n[Documento PDF: ${fileName}]: No extractable text layer and no multimodal OCR available. Filename registered as reference.`;
+              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'pdf_unreadable' });
             }
           }
         } else if (
@@ -1181,10 +1568,8 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
 
     const llmStart = Date.now();
     let streamResult: StreamResult;
-    const hasUploadedFiles = parsedFilesLog.length > 0;
-    const isTextOnlyModel = !(process.env.LLM_MODEL || '').toLowerCase().includes('gemini') && 
-                            !(process.env.LLM_MODEL || '').toLowerCase().includes('vision');
-    const dynamicModel = hasUploadedFiles && isTextOnlyModel ? 'gemini-1.5-flash' : undefined;
+    // File content is already pre-extracted to text (pdf-parse or Gemini multimodal)
+    // before this point. The chat always uses the configured LLM_MODEL. No dynamic override.
 
     try {
       streamResult = await streamChat({
@@ -1192,9 +1577,13 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
         messages: llmMessages,
         tools: ARIA_TOOLS,
         signal: requestAbortController.signal,
-        preferredModel: dynamicModel,
+        preferredModel: undefined,
         onChunk: (textChunk: string) => {
           if (!isAborted && !res.writableEnded) {
+            if (!firstChunkSent) {
+              clearInterval(heartbeatId);
+              firstChunkSent = true;
+            }
             res.write(`data: ${JSON.stringify({ type: 'chunk', text: textChunk })}\n\n`);
           }
         }
@@ -1303,9 +1692,18 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
         }
 
         if (!res.writableEnded && !isAborted) {
+          const grounded = groundCitations(
+            finalAnswerText,
+            evidenceUrlSet,
+            coachingMedia,
+            {
+              strict: process.env.STRICT_CITATION_GROUNDING !== "false",
+              maxRefCount: filteredLiterature.length
+            }
+          );
           res.write(`data: ${JSON.stringify({ 
             type: 'done', 
-            text: finalAnswerText,
+            text: grounded.text,
             functionCall: functionCallPayload 
           })}\n\n`);
           res.end();
@@ -1317,10 +1715,27 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
         
         // Map structured telemetry into normalized keys for ChatContainer & Firestore updates
         const pbMap: Record<string, string> = {};
+        const pbDetailMap: Record<string, any> = {};
         if (Array.isArray(args.personalBests)) {
           args.personalBests.forEach((pb: any) => {
-            if (pb.event && (pb.timeOrMark || pb.time)) {
-              pbMap[pb.event] = pb.timeOrMark || pb.time;
+            const mark = pb.timeOrMark || pb.time;
+            if (pb.event && mark) {
+              pbMap[pb.event] = mark;
+              if (
+                pb.date !== undefined ||
+                pb.competition !== undefined ||
+                pb.location !== undefined ||
+                pb.isOfficial !== undefined
+              ) {
+                pbDetailMap[pb.event] = {
+                  mark,
+                  date: pb.date || 'unknown',
+                  ...(pb.competition ? { competition: pb.competition } : {}),
+                  ...(pb.location ? { location: pb.location } : {}),
+                  ...(pb.isOfficial !== undefined ? { isOfficial: Boolean(pb.isOfficial) } : {}),
+                  source: 'aria_extraction'
+                };
+              }
             }
           });
         }
@@ -1332,16 +1747,95 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
           );
         }
 
+        const extractedYearsOfExperience =
+          typeof args.yearsOfExperience === 'number' &&
+          Number.isFinite(args.yearsOfExperience) &&
+          args.yearsOfExperience >= 0
+            ? Math.round(args.yearsOfExperience)
+            : undefined;
+
+        // Build and deduplicate goals (merge by (event, timeframe))
+        const nowIso = new Date().toISOString();
+        const goalsPayload: Goal[] = [];
+        let mergedAllGoals: Goal[] | undefined = undefined;
+        let hasGoalCheckDone = false;
+
+        if (Array.isArray(args.goals) && args.goals.length > 0) {
+          const workingGoals: Goal[] = Array.isArray(athleteProfile.goals) ? [...athleteProfile.goals] : [];
+          args.goals.forEach((rawGoal: any, idx: number) => {
+            if (!rawGoal || !rawGoal.targetMark || !rawGoal.event || !rawGoal.targetDate) return;
+            const timeframe = (['short', 'medium', 'long'].includes(rawGoal.timeframe) ? rawGoal.timeframe : 'short') as Goal['timeframe'];
+            const eventName = String(rawGoal.event).trim();
+            const resolvedBaseline =
+              rawGoal.baselineMark ||
+              resolveCurrentMarkForGoal(eventName, athleteProfile, undefined, String(rawGoal.targetMark)).mark ||
+              athleteProfile.personalBests?.[eventName];
+
+            const existingIdx = workingGoals.findIndex(
+              (g) =>
+                g.event.trim().toLowerCase() === eventName.toLowerCase() &&
+                g.timeframe === timeframe
+            );
+
+            if (existingIdx >= 0) {
+              console.info(`[Goals] Merged goal update for (${eventName}, ${timeframe})`);
+              const updatedGoal: Goal = {
+                ...workingGoals[existingIdx],
+                targetMark: String(rawGoal.targetMark),
+                targetDate: String(rawGoal.targetDate),
+                ...(resolvedBaseline && !workingGoals[existingIdx].baselineMark ? { baselineMark: String(resolvedBaseline) } : {}),
+                ...(rawGoal.notes ? { notes: String(rawGoal.notes) } : {}),
+                updatedAt: nowIso
+              };
+              workingGoals[existingIdx] = updatedGoal;
+              goalsPayload.push(updatedGoal);
+            } else {
+              const createdGoal: Goal = {
+                id: `goal_${Date.now()}_${idx}`,
+                timeframe,
+                event: eventName,
+                targetMark: String(rawGoal.targetMark),
+                ...(resolvedBaseline ? { baselineMark: String(resolvedBaseline) } : {}),
+                targetDate: String(rawGoal.targetDate),
+                createdAt: nowIso,
+                status: 'active',
+                createdBy: 'aria',
+                ...(rawGoal.notes ? { notes: String(rawGoal.notes) } : {})
+              };
+              workingGoals.unshift(createdGoal);
+              goalsPayload.push(createdGoal);
+            }
+          });
+          if (workingGoals.length > 0) {
+            mergedAllGoals = workingGoals;
+          }
+        }
+
         const functionCallPayload = {
           name: call.name,
           arguments: {
             personalBests: Object.keys(pbMap).length > 0 ? pbMap : undefined,
+            ...(Object.keys(pbDetailMap).length > 0 ? { personalBestDetails: pbDetailMap } : {}),
+            ...(extractedYearsOfExperience !== undefined ? { yearsOfExperience: extractedYearsOfExperience } : {}),
+            ...(goalsPayload.length > 0 ? { goals: goalsPayload } : {}),
             activeInjuries: injList.length > 0 ? injList : undefined,
             injuryReports: args.injuryReports,
             goalProjections: args.goalProjections,
             rawArgs: args
           }
         };
+
+        if (!hasGoalCheckDone) {
+          hasGoalCheckDone = true;
+          const updatedProfileForGoals: AthleteProfile = {
+            ...athleteProfile,
+            personalBests: { ...athleteProfile.personalBests, ...pbMap },
+            ...(Object.keys(pbDetailMap).length > 0
+              ? { personalBestDetails: { ...athleteProfile.personalBestDetails, ...pbDetailMap } }
+              : {})
+          };
+          await recalcAndPersistGoals(athleteId, updatedProfileForGoals, mergedAllGoals);
+        }
 
         const confirmationText = streamResult.text || "He actualizado tu perfil en STRIDES con estos parámetros. El sistema de entrenamiento integral está listo para el análisis táctico.";
         await completeToolCallWithAnswer(functionCallPayload, confirmationText);
@@ -1419,6 +1913,73 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
         const confirmationText = streamResult.text || "He actualizado tu perfil clínico y predisposiciones genéticas en STRIDES para asegurar que toda prescripción respete la tolerancia estructural de tus tejidos.";
         await completeToolCallWithAnswer(functionCallPayload, confirmationText);
         return;
+      } else if (call.name === 'updateFemaleHealth') {
+        const args = (call.args || {}) as any;
+        const existingFh = athleteProfile.femaleHealth;
+        const nowIso = new Date().toISOString();
+
+        const rawCycleLength = args.averageCycleLengthDays !== undefined
+          ? Number(args.averageCycleLengthDays)
+          : undefined;
+        const resolvedCycleLength =
+          rawCycleLength !== undefined && isValidCycleLength(rawCycleLength)
+            ? Math.round(rawCycleLength)
+            : existingFh?.averageCycleLengthDays;
+
+        const mergedRedSFlags = {
+          ...(existingFh?.redSFlags || {}),
+          ...(args.redSFlags && typeof args.redSFlags === 'object' ? args.redSFlags : {}),
+          ...(args.cycleRegularity === 'amenorrhea' ? { menstrualDysfunction: true } : {})
+        };
+
+        const mergedFemaleHealth: FemaleHealthProfile = {
+          enabled: args.enabled !== undefined ? Boolean(args.enabled) : Boolean(existingFh?.enabled ?? true),
+          privacyMode: existingFh?.privacyMode || 'private',
+          consentToCoachView: existingFh?.consentToCoachView ?? false,
+          ...(args.ageAtMenarche !== undefined ? { ageAtMenarche: Number(args.ageAtMenarche) } : existingFh?.ageAtMenarche !== undefined ? { ageAtMenarche: existingFh.ageAtMenarche } : {}),
+          ...(args.cycleRegularity ? { cycleRegularity: args.cycleRegularity } : existingFh?.cycleRegularity ? { cycleRegularity: existingFh.cycleRegularity } : {}),
+          ...(resolvedCycleLength !== undefined ? { averageCycleLengthDays: resolvedCycleLength } : {}),
+          ...(args.lastPeriodStart ? { lastPeriodStart: String(args.lastPeriodStart) } : existingFh?.lastPeriodStart ? { lastPeriodStart: existingFh.lastPeriodStart } : {}),
+          ...(args.hormonalContraception ? { hormonalContraception: args.hormonalContraception } : existingFh?.hormonalContraception ? { hormonalContraception: existingFh.hormonalContraception } : {}),
+          ...(Object.keys(mergedRedSFlags).length > 0 ? { redSFlags: mergedRedSFlags } : {}),
+          ...(args.notes ? { notes: String(args.notes) } : existingFh?.notes ? { notes: existingFh.notes } : {}),
+          updatedAt: nowIso
+        };
+
+        if (adminDb) {
+          let fhErr: any = null;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              await adminDb.collection('users').doc(athleteId).set(
+                { femaleHealth: encryptField(mergedFemaleHealth) },
+                { merge: true }
+              );
+              fhErr = null;
+              break;
+            } catch (writeErr: any) {
+              fhErr = writeErr;
+            }
+          }
+          if (fhErr) {
+            console.warn(`[FemaleHealth] Non-fatal adminDb write error for ${athleteId}:`, fhErr?.message || fhErr);
+          }
+        }
+
+        const functionCallPayload = {
+          name: 'updateFemaleHealth',
+          arguments: { femaleHealth: mergedFemaleHealth }
+        };
+
+        const needsMedWarning =
+          mergedFemaleHealth.cycleRegularity === 'amenorrhea' ||
+          Boolean(mergedFemaleHealth.redSFlags?.menstrualDysfunction);
+        const confirmationText =
+          streamResult.text ||
+          (needsMedWarning
+            ? 'He registrado tu información de salud femenina (opt-in) en tu perfil privado. Ante amenorrea o disfunción menstrual, es fundamental consultar presencialmente con un médico del deporte o ginecólogo para evaluar disponibilidad energética y salud ósea.'
+            : 'He registrado tus datos de salud femenina (opt-in) en tu perfil privado para orientar el entrenamiento de forma no clínica.');
+        await completeToolCallWithAnswer(functionCallPayload, confirmationText);
+        return;
       }
     }
 
@@ -1433,10 +1994,20 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
       return;
     }
 
+    const grounded = groundCitations(
+      streamResult.text,
+      evidenceUrlSet,
+      coachingMedia,
+      {
+        strict: process.env.STRICT_CITATION_GROUNDING !== "false",
+        maxRefCount: filteredLiterature.length
+      }
+    );
+
     const primaryCall = streamResult.functionCalls?.[0];
     res.write(`data: ${JSON.stringify({ 
       type: 'done', 
-      text: streamResult.text,
+      text: grounded.text,
       functionCall: primaryCall ? { name: primaryCall.name, arguments: primaryCall.arguments || primaryCall.args } : undefined
     })}\n\n`);
     res.end();
@@ -1475,7 +2046,7 @@ async function adminGetDoc(collection: string, id: string): Promise<any | null> 
 }
 const getAthleteProfile = async (athleteId: string): Promise<AthleteProfile | null> => {
   const raw = await adminGetDoc('users', athleteId);
-  return raw ? normalizeProfile(athleteId, raw).profile : null;
+  return raw ? normalizeProfile(athleteId, decryptProfileFields(raw)).profile : null;
 };
 const getAthletePeriodizationPlan = async (athleteId: string): Promise<AthletePeriodizationPlan | null> =>
   (await adminGetDoc('athletePeriodizationPlans', athleteId)) as AthletePeriodizationPlan | null;
@@ -1896,15 +2467,98 @@ app.post("/api/cron/scientific-refresh/longevity", async (req, res) => {
   }
 });
 
+/**
+ * Layer 3 Post-Stream Citation Validator
+ * Ensures emitted markdown citation links and [REF-N] identifiers match the actually retrieved evidence set.
+ * Never throws: on unexpected error, logs and returns original text untouched.
+ */
+function groundCitations(
+  text: string,
+  evidenceUrlSet: Set<string>,
+  coachingMedia: Array<{ url: string }>,
+  opts: { strict: boolean; maxRefCount?: number }
+): { text: string; stripped: string[] } {
+  try {
+    if (!text) return { text, stripped: [] };
+
+    const stripped: string[] = [];
+    const knownUrlSet = new Set<string>();
+    for (const u of evidenceUrlSet) {
+      if (u) knownUrlSet.add(normalizeCitationUrl(u));
+    }
+    if (Array.isArray(coachingMedia)) {
+      for (const m of coachingMedia) {
+        if (m && m.url) knownUrlSet.add(normalizeCitationUrl(m.url));
+      }
+    }
+
+    const plausibleDomainRegex = /^https?:\/\/(dx\.)?(doi\.org|pubmed\.ncbi\.nlm\.nih\.gov|europepmc\.org|arxiv\.org|clinicaltrials\.gov|openreview\.net|doaj\.org|openalex\.org)/i;
+
+    let rewritten = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (fullMatch, label, url) => {
+      const normalized = normalizeCitationUrl(url);
+      if (normalized && knownUrlSet.has(normalized)) {
+        return fullMatch;
+      }
+      if (opts.strict === true) {
+        stripped.push(url);
+        return label;
+      }
+      if (plausibleDomainRegex.test(url)) {
+        return fullMatch;
+      }
+      stripped.push(url);
+      return label;
+    });
+
+    const maxRefs = typeof opts.maxRefCount === 'number'
+      ? opts.maxRefCount
+      : (lastRetrievalHadEvidence ? evidenceUrlSet.size : 0);
+
+    rewritten = rewritten.replace(/\[REF-(\d+)\]/gi, (match, numStr) => {
+      const n = parseInt(numStr, 10);
+      if (isNaN(n) || n < 1 || n > maxRefs) {
+        return '[ref invalid]';
+      }
+      return match;
+    });
+
+    if (stripped.length > 0) {
+      console.warn(`[CitationGuard] Stripped ${stripped.length} ungrounded citation(s) (hadEvidence=${lastRetrievalHadEvidence}): ${stripped.join(', ')}`);
+    }
+
+    return { text: rewritten, stripped };
+  } catch (err: any) {
+    console.error(`[CitationGuard] Validator error — passing through original text: ${err?.message || err}`);
+    return { text, stripped: [] };
+  }
+}
+
 async function startServer() {
-  const PORT = Number(process.env.PORT) || 3000;
+  const portArgIdx = process.argv.indexOf('--port');
+  const cliPort = portArgIdx !== -1 ? Number(process.argv[portArgIdx + 1]) : NaN;
+  const hostArgIdx = process.argv.indexOf('--host');
+  const HOST = hostArgIdx !== -1 && process.argv[hostArgIdx + 1] ? process.argv[hostArgIdx + 1] : "0.0.0.0";
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT) || 8080;
+  const PORT =
+    Number.isInteger(cliPort) && cliPort > 0
+      ? cliPort
+      : Number.isInteger(envPort) && envPort > 0 && envPort !== nginxPort
+        ? envPort
+        : Number(process.env.DEFAULT_APP_PORT) || 3000;
+
   const httpServer = http.createServer(app);
+  const enableHmr = process.env.ENABLE_HMR === 'true';
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       // HMR is off by default: behind the AI Studio / Cloud Run proxy the HMR websocket cannot open and
       // floods the console. Set ENABLE_HMR=true locally to use it; it then shares the app's HTTP server (no port 24678).
-      server: { middlewareMode: true, hmr: process.env.ENABLE_HMR === 'true' ? { server: httpServer } : false },
+      server: {
+        middlewareMode: true,
+        hmr: enableHmr ? { server: httpServer } : false,
+        ...(enableHmr ? {} : { ws: false as const }),
+      },
       appType: "spa"
     });
     app.use(vite.middlewares);
@@ -1924,11 +2578,23 @@ async function startServer() {
     throw err;
   });
 
-  httpServer.listen(PORT, "0.0.0.0", () => {
+  // Fire-and-forget asynchronous bucket cache warm-up at server boot
+  try {
+    warmScienceBucketCache(500).catch((err: any) => {
+      console.warn('[WarmCache] Boot warm-up warning:', err?.message || err);
+    });
+  } catch (err: any) {
+    console.warn('[WarmCache] Boot warm-up setup error:', err?.message || err);
+  }
+
+  httpServer.listen(PORT, HOST, () => {
     console.log(`STRIDES Server active on port ${PORT}`);
     // Check GCP metadata server reachability with 1s timeout and log warning if unreachable
     checkGcpMetadataAvailability().catch(() => {});
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Startup Fatal] Failed to start STRIDES server:', err);
+  process.exit(1);
+});

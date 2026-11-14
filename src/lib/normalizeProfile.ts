@@ -1,7 +1,11 @@
 import { 
   AthleteProfile, 
   TrackDiscipline, 
-  PowerRecord 
+  PowerRecord,
+  PersonalBestDetail,
+  FemaleHealthProfile,
+  BodyComposition,
+  BodyMeasurements
 } from '../types';
 
 /**
@@ -134,6 +138,111 @@ export function normalizeProfile(athleteId: string, raw: any): { profile: Athlet
     personalBests = raw.personalBests;
   }
 
+  // Filter out null/empty values (supports Firestore key deletions)
+  const cleanPersonalBests: Record<string, string> = {};
+  for (const [k, v] of Object.entries(personalBests)) {
+    if (typeof v === 'string' && v.trim().length > 0) {
+      cleanPersonalBests[k] = v;
+    }
+  }
+  personalBests = cleanPersonalBests;
+
+  // 3b. Structured PB Details migration & Sports Career passthrough
+  let personalBestDetails: Record<string, PersonalBestDetail> | undefined = undefined;
+  if (
+    raw.personalBestDetails &&
+    typeof raw.personalBestDetails === 'object' &&
+    !Array.isArray(raw.personalBestDetails)
+  ) {
+    const cleanedDetails: Record<string, PersonalBestDetail> = {};
+    for (const [k, val] of Object.entries(raw.personalBestDetails)) {
+      if (val && typeof val === 'object' && typeof (val as any).mark === 'string' && (val as any).mark.trim().length > 0) {
+        cleanedDetails[k] = val as PersonalBestDetail;
+      }
+    }
+    if (Object.keys(cleanedDetails).length > 0) {
+      personalBestDetails = cleanedDetails;
+    }
+  }
+  // CRITICAL SYNC FIX: personalBests is the source of truth for the
+  // current mark (STRIDES writes to pbs → personalBests via
+  // enrichCompatibilityFields). personalBestDetails holds ARIA-only
+  // metadata (date, competition, location, isOfficial, source).
+  // We must ALWAYS merge the current mark from personalBests into
+  // personalBestDetails so that PB updates made in STRIDES reflect in
+  // ARIA on the next read. Metadata for existing events is preserved.
+
+  const ensureDetailsObject = () => {
+    if (!personalBestDetails) personalBestDetails = {};
+  };
+
+  for (const [event, mark] of Object.entries(personalBests)) {
+    if (typeof mark === 'string' && mark.trim().length > 0) {
+      ensureDetailsObject();
+      const existing = personalBestDetails![event];
+      if (existing) {
+        // Preserve metadata; update mark if it drifted from STRIDES
+        if (existing.mark !== mark) {
+          personalBestDetails![event] = { ...existing, mark };
+          needsSave = true;
+        }
+      } else {
+        // New event added by STRIDES — synthesize metadata
+        personalBestDetails![event] = { mark, date: 'unknown', source: 'manual' };
+        needsSave = true;
+      }
+    }
+  }
+
+  // Remove entries no longer present in personalBests (STRIDES deleted a PB)
+  if (personalBestDetails) {
+    for (const event of Object.keys(personalBestDetails)) {
+      if (!(event in personalBests)) {
+        delete personalBestDetails[event];
+        needsSave = true;
+      }
+    }
+  }
+
+  // 3b. Years of athletic experience (optional, integer >= 0)
+  let yearsOfExperience: number | undefined;
+  if (
+    typeof raw.yearsOfExperience === 'number' &&
+    Number.isFinite(raw.yearsOfExperience) &&
+    raw.yearsOfExperience >= 0
+  ) {
+    yearsOfExperience = Math.round(raw.yearsOfExperience);
+  } else if (typeof raw.yearsOfExperience === 'string') {
+    const parsed = parseInt(raw.yearsOfExperience, 10);
+    if (!isNaN(parsed) && parsed >= 0) yearsOfExperience = parsed;
+  }
+
+  // 3c. Goals (defensive read: preserve array or leave undefined)
+  const goals = Array.isArray(raw.goals) ? raw.goals : undefined;
+
+  // 3e. Female Health (OPT-IN: preserve only if explicitly present on document)
+  let femaleHealth: FemaleHealthProfile | undefined = undefined;
+  if (raw.femaleHealth && typeof raw.femaleHealth === 'object' && !Array.isArray(raw.femaleHealth)) {
+    femaleHealth = {
+      ...(raw.femaleHealth as FemaleHealthProfile),
+      enabled: Boolean(raw.femaleHealth.enabled),
+      privacyMode: raw.femaleHealth.privacyMode || 'private',
+      consentToCoachView: raw.femaleHealth.consentToCoachView ?? false,
+      updatedAt: typeof raw.femaleHealth.updatedAt === 'string' ? raw.femaleHealth.updatedAt : new Date().toISOString()
+    };
+  }
+
+  // 3f. Body Composition & Body Measurements (optional encrypted objects)
+  const bodyComposition: BodyComposition | undefined =
+    raw.bodyComposition && typeof raw.bodyComposition === 'object' && !Array.isArray(raw.bodyComposition)
+      ? (raw.bodyComposition as BodyComposition)
+      : undefined;
+
+  const bodyMeasurements: BodyMeasurements | undefined =
+    raw.bodyMeasurements && typeof raw.bodyMeasurements === 'object' && !Array.isArray(raw.bodyMeasurements)
+      ? (raw.bodyMeasurements as BodyMeasurements)
+      : undefined;
+
   // 4. Power Records / PRs (Convert exact array entries, no invented values)
   let powerRecords: PowerRecord[] = [];
   if (Array.isArray(raw.powerRecords) && raw.powerRecords.length > 0) {
@@ -187,6 +296,12 @@ export function normalizeProfile(athleteId: string, raw: any): { profile: Athlet
     },
     targetEvents,
     personalBests,
+    ...(personalBestDetails ? { personalBestDetails } : {}),
+    ...(yearsOfExperience !== undefined ? { yearsOfExperience } : {}),
+    ...(goals !== undefined ? { goals } : {}),
+    ...(femaleHealth ? { femaleHealth } : {}),
+    ...(bodyComposition ? { bodyComposition } : {}),
+    ...(bodyMeasurements ? { bodyMeasurements } : {}),
     powerRecords,
     activeInjuries: Array.isArray(raw.activeInjuries) ? raw.activeInjuries : [],
     injuryHistory: Array.isArray(raw.injuryHistory) ? raw.injuryHistory : [],
@@ -195,6 +310,7 @@ export function normalizeProfile(athleteId: string, raw: any): { profile: Athlet
     clinicalHistory: Array.isArray(raw.clinicalHistory) ? raw.clinicalHistory : [],
     geneticPredispositions: Array.isArray(raw.geneticPredispositions) ? raw.geneticPredispositions : [],
     videoAnalyses: Array.isArray(raw.videoAnalyses) ? raw.videoAnalyses : [],
+    ...(raw.coachMethodologyDoc ? { coachMethodologyDoc: raw.coachMethodologyDoc } : {}),
     onboardingComplete: raw.onboardingComplete === true ? true : Boolean(raw.onboardingComplete || raw.isOnboarded || raw.onboarded),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString()
   };

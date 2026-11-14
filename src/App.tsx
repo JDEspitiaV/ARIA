@@ -47,6 +47,9 @@ import { AuthModal } from './components/AuthModal';
 import { UnsubscribedOnboardingModal } from './components/UnsubscribedOnboardingModal';
 import { EventStandardsModal } from './components/EventStandardsModal';
 import { PeriodizationCalendarModal } from './components/PeriodizationCalendarModal';
+import { AthleteProfileModal } from './components/AthleteProfileModal';
+import { GoalsModal } from './components/GoalsModal';
+import { FemaleHealthModal } from './components/FemaleHealthModal';
 import { WifiOff, RefreshCw } from 'lucide-react';
 
 // Evaluates onboarding status based on explicit data completeness:
@@ -90,6 +93,9 @@ export default function App() {
   const [showCoachModal, setShowCoachModal] = useState(false);
   const [showStandardsModal, setShowStandardsModal] = useState(false);
   const [showPeriodizationModal, setShowPeriodizationModal] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showGoalsModal, setShowGoalsModal] = useState(false);
+  const [showFemaleHealthModal, setShowFemaleHealthModal] = useState(false);
   const [periodizationPlan, setPeriodizationPlan] = useState<AthletePeriodizationPlan | null>(null);
   const [competitionCalendar, setCompetitionCalendar] = useState<CompetitionCalendar | null>(null);
   const [inferredContext, setInferredContext] = useState<InferredTrainingContext | null>(null);
@@ -230,11 +236,17 @@ export default function App() {
         timestamp: new Date().toISOString()
       };
 
-      // Run cleanup async in background (Temporarily disabled per request)
-      // cleanupOrphanedThreads(userId, userThreads);
-      checkAndCleanupExpiredFiles(userId).then(count => {
-        if (count > 0) console.log(`[48h-CLEANUP] Cleaned ${count} expired files for user ${userId}`);
-      }).catch(err => console.warn('[48h-CLEANUP] Background check error:', err));
+      // Defer 48h expired file cleanup so it never competes with initial thread loading
+      const runDeferredCleanup = () => {
+        checkAndCleanupExpiredFiles(userId).then(count => {
+          if (count > 0) console.log(`[48h-CLEANUP] Cleaned ${count} expired files for user ${userId}`);
+        }).catch(err => console.warn('[48h-CLEANUP] Background check error:', err));
+      };
+      if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+        (window as any).requestIdleCallback(runDeferredCleanup, { timeout: 4000 });
+      } else {
+        setTimeout(runDeferredCleanup, 3000);
+      }
 
       // Restore most recent active thread and full conversation history
       const latestThread = userThreads[0];
@@ -611,6 +623,36 @@ export default function App() {
         />
       )}
 
+      {/* Athlete Profile Modal */}
+      {showProfileModal && athlete && (
+        <AthleteProfileModal
+          athlete={athlete}
+          setAthlete={setAthlete}
+          isOpen={showProfileModal}
+          onClose={() => setShowProfileModal(false)}
+        />
+      )}
+
+      {/* Goals Modal */}
+      {showGoalsModal && athlete && (
+        <GoalsModal
+          athlete={athlete}
+          setAthlete={setAthlete}
+          isOpen={showGoalsModal}
+          onClose={() => setShowGoalsModal(false)}
+        />
+      )}
+
+      {/* Female Health Modal (Strictly Sex-Gated to FEMALE) */}
+      {showFemaleHealthModal && athlete && athlete.anthropometrics?.sex === 'FEMALE' && (
+        <FemaleHealthModal
+          athlete={athlete}
+          setAthlete={setAthlete}
+          isOpen={showFemaleHealthModal}
+          onClose={() => setShowFemaleHealthModal(false)}
+        />
+      )}
+
       {/* Header Bar */}
       {athlete && !isProfileLoading && (
         <Header
@@ -623,6 +665,13 @@ export default function App() {
           onOpenCoachMethodology={() => setShowCoachModal(true)}
           onOpenEventStandards={() => setShowStandardsModal(true)}
           onOpenPeriodization={() => setShowPeriodizationModal(true)}
+          onOpenProfile={() => setShowProfileModal(true)}
+          onOpenGoals={() => setShowGoalsModal(true)}
+          onOpenFemaleHealth={
+            athlete.anthropometrics?.sex === 'FEMALE'
+              ? () => setShowFemaleHealthModal(true)
+              : undefined
+          }
           onToggleSidebar={() => setSidebarOpen(prev => !prev)}
           onSignOut={handleSignOut}
         />

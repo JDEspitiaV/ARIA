@@ -42,6 +42,12 @@ import {
 } from '../types';
 import appletConfig from '../../firebase-applet-config.json';
 import { authFetch } from './authFetch';
+import {
+  SENSITIVE_FIELDS,
+  decryptProfileFieldsOnServer,
+  encryptProfileFieldsOnServer,
+  isEncrypted
+} from './encryptionBridge';
 import { normalizeProfile } from './normalizeProfile';
 export { normalizeProfile };
 
@@ -216,14 +222,41 @@ export async function getAthleteProfile(athleteId: string): Promise<AthleteProfi
     '| uid:', athleteId, '| exists:', snap.exists(),
     '| onboardingComplete:', snap.exists() ? snap.data().onboardingComplete : 'n/a');
   if (snap.exists()) {
-    const raw = snap.data();
+    const raw = { ...snap.data() } as Record<string, any>;
+
+    // Step 1: decrypt sensitive fields via server bridge
+    const ciphertextMap: Record<string, string> = {};
+    for (const k of SENSITIVE_FIELDS) {
+      if (typeof raw[k] === 'string' && raw[k].startsWith('enc:')) {
+        ciphertextMap[k] = raw[k];
+      }
+    }
+    let hasUnresolvedCiphertext = false;
+    if (Object.keys(ciphertextMap).length > 0) {
+      const decrypted = await decryptProfileFieldsOnServer(ciphertextMap);
+      for (const [k, v] of Object.entries(decrypted)) {
+        if (typeof v === 'string' && v.startsWith('enc:')) {
+          hasUnresolvedCiphertext = true;
+        } else if (
+          Array.isArray(v) ||
+          (v !== null && typeof v === 'object') ||
+          typeof v === 'number' ||
+          typeof v === 'boolean' ||
+          typeof v === 'string'
+        ) {
+          raw[k] = v;
+        }
+      }
+    }
+
+    // Step 2: normalizeProfile as usual (existing flow)
     const { profile, needsSave } = normalizeProfile(athleteId, raw);
     if (raw.onboardingComplete === true) {
       profile.onboardingComplete = true;
     }
     
     // One-time migration backfill: persist normalized shape back to Firestore
-    if (needsSave || !raw.anthropometrics || !raw.targetEvents) {
+    if (!hasUnresolvedCiphertext && (needsSave || !raw.anthropometrics || !raw.targetEvents)) {
       try {
         await updateAthleteProfile(athleteId, profile);
       } catch {}
@@ -325,8 +358,22 @@ export async function updateAthleteProfile(
   updates: Partial<AthleteProfile>
 ): Promise<void> {
   const profileRef = doc(db, 'users', athleteId);
+
+  const sensitiveUpdates: Record<string, unknown> = {};
+  const plaintextUpdates: Record<string, any> = {};
+  for (const [k, v] of Object.entries(updates)) {
+    if (SENSITIVE_FIELDS.includes(k) && v !== undefined && !isEncrypted(v)) {
+      sensitiveUpdates[k] = v;
+    } else {
+      plaintextUpdates[k] = v;
+    }
+  }
+  if (Object.keys(sensitiveUpdates).length > 0) {
+    const encrypted = await encryptProfileFieldsOnServer(sensitiveUpdates);
+    Object.assign(plaintextUpdates, encrypted);
+  }
   
-  const flatUpdates = flattenToDotNotation(updates);
+  const flatUpdates = flattenToDotNotation(plaintextUpdates);
   flatUpdates.updatedAt = new Date().toISOString();
 
   // Enforce merge: true explicitly
@@ -353,6 +400,30 @@ export async function getChatThreads(userId: string): Promise<ChatThread[]> {
         messageCount: data.messageCount || 0
       });
     });
+
+    const ciphertextMap: Record<string, string> = {};
+    threads.forEach((t, idx) => {
+      if (typeof t.lastMessagePreview === 'string' && t.lastMessagePreview.startsWith('enc:')) {
+        ciphertextMap[`p_${idx}`] = t.lastMessagePreview;
+      }
+      if (typeof t.keyFactSummary === 'string' && t.keyFactSummary.startsWith('enc:')) {
+        ciphertextMap[`s_${idx}`] = t.keyFactSummary;
+      }
+    });
+    if (Object.keys(ciphertextMap).length > 0) {
+      const decrypted = await decryptProfileFieldsOnServer(ciphertextMap);
+      threads.forEach((t, idx) => {
+        const pk = `p_${idx}`;
+        const sk = `s_${idx}`;
+        if (pk in decrypted && typeof decrypted[pk] === 'string') {
+          t.lastMessagePreview = decrypted[pk] as string;
+        }
+        if (sk in decrypted && typeof decrypted[sk] === 'string') {
+          t.keyFactSummary = decrypted[sk] as string;
+        }
+      });
+    }
+
     return threads;
   } catch (err: any) {
     handleFirestoreError(err, OperationType.GET, `users/${auth.currentUser?.uid || userId}/chatThreads`);
@@ -387,8 +458,26 @@ export async function createChatThread(userId: string, title = 'New Tactical Ses
 export async function saveChatThread(userId: string, thread: Partial<ChatThread> & { id: string }): Promise<void> {
   const activeUserId = auth.currentUser?.uid || userId;
   try {
+    const payload: Partial<ChatThread> & { id: string } = { ...thread };
+    const toEncrypt: Record<string, string> = {};
+    if (typeof payload.keyFactSummary === 'string' && payload.keyFactSummary.length > 0 && !isEncrypted(payload.keyFactSummary)) {
+      toEncrypt.keyFactSummary = payload.keyFactSummary;
+    }
+    if (typeof payload.lastMessagePreview === 'string' && payload.lastMessagePreview.length > 0 && !isEncrypted(payload.lastMessagePreview)) {
+      toEncrypt.lastMessagePreview = payload.lastMessagePreview;
+    }
+    if (Object.keys(toEncrypt).length > 0) {
+      try {
+        const encMap = await encryptProfileFieldsOnServer(toEncrypt);
+        if (encMap.keyFactSummary) payload.keyFactSummary = encMap.keyFactSummary;
+        if (encMap.lastMessagePreview) payload.lastMessagePreview = encMap.lastMessagePreview;
+      } catch (encErr) {
+        console.warn('[saveChatThread] Failed to encrypt thread summary fields:', encErr);
+      }
+    }
+
     const threadRef = doc(db, 'users', activeUserId, 'chatThreads', thread.id);
-    await setDoc(threadRef, sanitizeForFirestore({ ...thread, updatedAt: new Date().toISOString() }), { merge: true });
+    await setDoc(threadRef, sanitizeForFirestore({ ...payload, updatedAt: new Date().toISOString() }), { merge: true });
   } catch (err: any) {
     handleFirestoreError(err, OperationType.WRITE, `users/${activeUserId}/chatThreads/${thread.id}`);
     console.warn('Error saving chat thread:', err);
@@ -426,7 +515,7 @@ export async function getThreadMessages(userId: string, threadId: string): Promi
   const activeUserId = auth.currentUser?.uid || userId;
   try {
     const msgsRef = collection(db, 'users', activeUserId, 'chatThreads', threadId, 'messages');
-    const q = query(msgsRef, orderBy('timestamp', 'desc'), limit(200));
+    const q = query(msgsRef, orderBy('timestamp', 'desc'), limit(50));
     const snapshot = await getDocs(q);
     const messages: ChatMessage[] = [];
     snapshot.forEach(docSnap => {
@@ -438,6 +527,23 @@ export async function getThreadMessages(userId: string, threadId: string): Promi
       const timeB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
       return timeA - timeB;
     });
+
+    const ciphertextMap: Record<string, string> = {};
+    messages.forEach((msg, idx) => {
+      if (typeof msg.content === 'string' && msg.content.startsWith('enc:')) {
+        ciphertextMap[`m_${idx}`] = msg.content;
+      }
+    });
+    if (Object.keys(ciphertextMap).length > 0) {
+      const decrypted = await decryptProfileFieldsOnServer(ciphertextMap);
+      messages.forEach((msg, idx) => {
+        const key = `m_${idx}`;
+        if (key in decrypted && typeof decrypted[key] === 'string') {
+          msg.content = decrypted[key] as string;
+        }
+      });
+    }
+
     return messages;
   } catch (err: any) {
     handleFirestoreError(err, OperationType.GET, `users/${activeUserId}/chatThreads/${threadId}/messages`);
@@ -492,12 +598,28 @@ export async function saveThreadMessage(userId: string, threadId: string, messag
     return;
   }
   const msgPath = `users/${activeUserId}/chatThreads/${threadId}/messages/${message.id}`;
-  const threadPath = `users/${activeUserId}/chatThreads/${threadId}`;
   const msgRef = doc(db, 'users', activeUserId, 'chatThreads', threadId, 'messages', message.id);
   const threadRef = doc(db, 'users', activeUserId, 'chatThreads', threadId);
-  const preview = (message.content || '').slice(0, 80).replace(/[#*`\n]/g, ' ').trim() + ((message.content || '').length > 80 ? '...' : '');
+  let preview = (message.content || '').slice(0, 80).replace(/[#*`\n]/g, ' ').trim() + ((message.content || '').length > 80 ? '...' : '');
   const sanitizedMsg = sanitizeForFirestore(message);
   const nowIso = new Date().toISOString();
+
+  const toEncrypt: Record<string, string> = {};
+  if (typeof sanitizedMsg.content === 'string' && !isEncrypted(sanitizedMsg.content)) {
+    toEncrypt._msgContent = sanitizedMsg.content;
+  }
+  if (preview && !isEncrypted(preview)) {
+    toEncrypt._preview = preview;
+  }
+  if (Object.keys(toEncrypt).length > 0) {
+    try {
+      const encMap = await encryptProfileFieldsOnServer(toEncrypt);
+      if (encMap._msgContent) sanitizedMsg.content = encMap._msgContent;
+      if (encMap._preview) preview = encMap._preview;
+    } catch (encErr) {
+      console.warn('[saveThreadMessage] Failed to encrypt message/preview:', encErr);
+    }
+  }
 
   try {
     // Atomic update using Firestore runTransaction to ensure message document & messageCount increment are written together
@@ -564,16 +686,35 @@ export async function getUserPastThreadFacts(userId: string, currentThreadId?: s
     const threadsRef = collection(db, 'users', activeUserId, 'chatThreads');
     const q = query(threadsRef, orderBy('updatedAt', 'desc'), limit(50));
     const snapshot = await getDocs(q);
-    const summaries: string[] = [];
+    const rawEntries: Array<{ title: string; summary: string }> = [];
+    const ciphertextMap: Record<string, string> = {};
+
     snapshot.forEach(docSnap => {
       if (docSnap.id !== currentThreadId) {
         const data = docSnap.data();
         if (data.keyFactSummary && typeof data.keyFactSummary === 'string' && data.keyFactSummary.trim().length > 0) {
-          summaries.push(`[Session: "${data.title || 'Past Session'}"] ${data.keyFactSummary}`);
+          const idx = rawEntries.length;
+          rawEntries.push({ title: data.title || 'Past Session', summary: data.keyFactSummary });
+          if (data.keyFactSummary.startsWith('enc:')) {
+            ciphertextMap[`f_${idx}`] = data.keyFactSummary;
+          }
         }
       }
     });
-    return summaries;
+
+    if (Object.keys(ciphertextMap).length > 0) {
+      const decrypted = await decryptProfileFieldsOnServer(ciphertextMap);
+      rawEntries.forEach((entry, idx) => {
+        const key = `f_${idx}`;
+        if (key in decrypted && typeof decrypted[key] === 'string') {
+          entry.summary = decrypted[key] as string;
+        }
+      });
+    }
+
+    return rawEntries
+      .filter(entry => !entry.summary.startsWith('enc:'))
+      .map(entry => `[Session: "${entry.title}"] ${entry.summary}`);
   } catch (err) {
     console.warn('Error getting past thread facts:', err);
     return [];
@@ -584,8 +725,19 @@ export async function saveChatMessage(athleteId: string, message: ChatMessage): 
   const activeUserId = auth.currentUser?.uid || athleteId;
   const msgPath = `users/${activeUserId}/messages/${message.id}`;
   try {
+    const sanitizedMsg = sanitizeForFirestore(message);
+    if (typeof sanitizedMsg.content === 'string' && !isEncrypted(sanitizedMsg.content)) {
+      try {
+        const encMap = await encryptProfileFieldsOnServer({ _msgContent: sanitizedMsg.content });
+        if (encMap._msgContent) {
+          sanitizedMsg.content = encMap._msgContent;
+        }
+      } catch (encErr) {
+        console.warn('[saveChatMessage] Failed to encrypt message content:', encErr);
+      }
+    }
     const msgRef = doc(db, 'users', activeUserId, 'messages', message.id);
-    await setDoc(msgRef, sanitizeForFirestore(message), { merge: true });
+    await setDoc(msgRef, sanitizedMsg, { merge: true });
   } catch (err: any) {
     handleFirestoreError(err, OperationType.WRITE, msgPath);
     console.warn('[saveChatMessage] Error saving chat message:', err);

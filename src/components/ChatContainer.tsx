@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback, memo } from 'react';
 import { 
   Send, 
   RefreshCw, 
@@ -57,6 +57,41 @@ import { authFetch } from '../lib/authFetch';
  * ============================================================================
  */
 
+interface VoiceVisualizerProps {
+  bars: number[];
+  volume: number;
+}
+
+const VoiceVisualizer = memo<VoiceVisualizerProps>(({ bars, volume }) => {
+  return (
+    <div className="flex items-center gap-[3px] h-5 px-0.5" aria-hidden="true">
+      {bars.map((bar, idx) => {
+        const isActiveLevel = volume > 5;
+        const barHeight = isActiveLevel 
+          ? Math.max(4, Math.round((bar / 100) * 18)) 
+          : 4;
+        return (
+          <span
+            key={idx}
+            className="w-1 rounded-full transition-all duration-75"
+            style={{
+              height: `${barHeight}px`,
+              backgroundColor: volume > 50
+                ? '#34d399' // emerald-400
+                : volume > 15
+                  ? '#10b981' // emerald-500
+                  : '#065f46', // emerald-800
+              boxShadow: volume > 15 
+                ? '0 0 6px rgba(52,211,153,0.6)' 
+                : 'none',
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+});
+
 interface ChatContainerProps {
   athlete: AthleteProfile;
   setAthlete: React.Dispatch<React.SetStateAction<AthleteProfile>>;
@@ -106,6 +141,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const isSendingRef = useRef(false);
   const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const streamingAssistantIdRef = useRef<string | null>(null);
 
   // Voice Recording (Web Speech API) & Live Audio Waveform / Volume Meter
   const [isListening, setIsListening] = useState(false);
@@ -419,7 +455,10 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
 
   // Auto scroll
   const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView({ 
+      behavior: isLoading ? 'auto' : 'smooth',
+      block: 'end'
+    });
   };
 
   useEffect(() => {
@@ -496,7 +535,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
   }, [athlete?.id, gateDecision?.mode, messages.length]);
 
   // Handle Quick Action Pill Clicks with Instant Persistence
-  const handleSelectInjuryPrompt = async (prompt: string) => {
+  const handleSelectInjuryPrompt = useCallback(async (prompt: string) => {
     setInputMessage(prompt);
     
     // Explicitly update Firestore with reviewed status to ensure persistence
@@ -514,7 +553,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
 
     // Call chat API
     handleSendMessage(prompt);
-  };
+  }, [athlete.id, setAthlete, handleSendMessage]);
 
   // Handle Multi-file selection & Drag-and-Drop (Max 10 files, 15MB per file, 50MB combined limit)
   const processSelectedFiles = (selectedList: File[]) => {
@@ -623,7 +662,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
   };
 
   // Edit message handler: Truncates thread back to edited message and loads into input
-  const handleEditMessage = async (msg: ChatMessage) => {
+  const handleEditMessage = useCallback(async (msg: ChatMessage) => {
     const msgIndex = messages.findIndex(m => m.id === msg.id);
     if (msgIndex === -1) return;
 
@@ -643,10 +682,10 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
     if (activeThreadId && idsToPurge.length > 0) {
       await deleteThreadMessages(athlete.id, activeThreadId, idsToPurge);
     }
-  };
+  }, [messages, activeThreadId, athlete.id, setMessages]);
 
   // Regenerate response handler: Removes assistant response and triggers re-generation
-  const handleRegenerateResponse = async (assistantMsg: ChatMessage) => {
+  const handleRegenerateResponse = useCallback(async (assistantMsg: ChatMessage) => {
     const assistantIndex = messages.findIndex(m => m.id === assistantMsg.id);
     if (assistantIndex === -1) return;
 
@@ -674,14 +713,14 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
 
     // Re-dispatch synthesis for that user prompt without duplicating the existing user message
     handleSendMessage(precedingUserMsg.content, remainingMessages, { isRegenerate: true });
-  };
+  }, [messages, activeThreadId, athlete.id, setMessages, handleSendMessage]);
 
   // Function to handle user message submission
-  const handleSendMessage = async (
+  async function handleSendMessage(
     textToSend?: string, 
     customBaseMessages?: ChatMessage[],
     options?: { isRegenerate?: boolean }
-  ) => {
+  ) {
     if (isListeningRef.current) {
       stopListening();
     }
@@ -849,6 +888,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
 
       // Create streaming placeholder assistant message
       streamingAssistantId = `assistant-${Date.now()}`;
+      streamingAssistantIdRef.current = streamingAssistantId;
       let accumulatedContent = '';
       let functionCallPayload: any = null;
 
@@ -867,6 +907,8 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
 
       if (reader) {
         let buffer = '';
+        let pendingBuffer = '';
+        let flushTimer: NodeJS.Timeout | null = null;
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -890,9 +932,15 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
                   setIsSlowWarning(false);
 
                   accumulatedContent += eventData.text;
-                  setMessages(prev => 
-                    prev.map(m => m.id === streamingAssistantId ? { ...m, content: accumulatedContent } : m)
-                  );
+                  pendingBuffer = accumulatedContent;
+                  if (!flushTimer) {
+                    flushTimer = setTimeout(() => {
+                      flushTimer = null;
+                      setMessages(prev => 
+                        prev.map(m => m.id === streamingAssistantId ? { ...m, content: pendingBuffer } : m)
+                      );
+                    }, 50);
+                  }
                 } else if (typeof eventData.text === 'string' && !eventData.type) {
                   // Standard SSE text payload fallback
                   if (watchdogTimer) {
@@ -902,16 +950,26 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
                   setIsSlowWarning(false);
 
                   accumulatedContent += eventData.text;
+                  pendingBuffer = accumulatedContent;
+                  if (!flushTimer) {
+                    flushTimer = setTimeout(() => {
+                      flushTimer = null;
+                      setMessages(prev => 
+                        prev.map(m => m.id === streamingAssistantId ? { ...m, content: pendingBuffer } : m)
+                      );
+                    }, 50);
+                  }
+                } else if (eventData.type === 'done') {
+                  if (flushTimer) {
+                    clearTimeout(flushTimer);
+                    flushTimer = null;
+                  }
+                  if (eventData.text && !accumulatedContent) {
+                    accumulatedContent = eventData.text;
+                  }
                   setMessages(prev => 
                     prev.map(m => m.id === streamingAssistantId ? { ...m, content: accumulatedContent } : m)
                   );
-                } else if (eventData.type === 'done') {
-                  if (eventData.text && !accumulatedContent) {
-                    accumulatedContent = eventData.text;
-                    setMessages(prev => 
-                      prev.map(m => m.id === streamingAssistantId ? { ...m, content: accumulatedContent } : m)
-                    );
-                  }
                   if (eventData.functionCall) {
                     functionCallPayload = eventData.functionCall;
                   }
@@ -930,6 +988,13 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
             }
           }
         }
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+          setMessages(prev => 
+            prev.map(m => m.id === streamingAssistantId ? { ...m, content: pendingBuffer } : m)
+          );
+        }
       }
 
       // Stage 6: Response Rendered Logging
@@ -946,6 +1011,10 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         
         const updates: Partial<AthleteProfile> = {};
         if (args.personalBests) updates.personalBests = { ...athlete.personalBests, ...args.personalBests };
+        if (args.personalBestDetails) updates.personalBestDetails = { ...athlete.personalBestDetails, ...args.personalBestDetails };
+        if (typeof args.yearsOfExperience === 'number' && args.yearsOfExperience >= 0) {
+          updates.yearsOfExperience = Math.round(args.yearsOfExperience);
+        }
         if (args.activeInjuries) updates.activeInjuries = args.activeInjuries;
         if (args.kineticDeficiencies) updates.kineticDeficiencies = args.kineticDeficiencies;
         if (args.targetEvents) updates.targetEvents = args.targetEvents;
@@ -1029,6 +1098,18 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         if (Object.keys(updates).length > 0) {
           await updateAthleteProfile(athlete.id, updates);
           setAthlete(prev => ({ ...prev, ...updates }));
+        }
+      } else if (functionCallPayload && functionCallPayload.name === 'updateFemaleHealth') {
+        const args = functionCallPayload.arguments || {};
+        if (args.femaleHealth) {
+          setStatusLog('Guardando salud femenina (opt-in)...');
+          try {
+            await updateAthleteProfile(athlete.id, { femaleHealth: args.femaleHealth });
+            setAthlete(prev => prev ? ({ ...prev, femaleHealth: args.femaleHealth }) : prev);
+          } catch (fhErr: any) {
+            console.warn('Error saving femaleHealth from ARIA tool:', fhErr);
+            setStatusLog(`Error al guardar salud femenina: ${fhErr?.message || 'Error de red'}`);
+          }
         }
       }
 
@@ -1127,6 +1208,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
       };
       setMessages(prev => [...prev, errorMsg]);
     } finally {
+      streamingAssistantIdRef.current = null;
       if (totalTimeoutId) clearTimeout(totalTimeoutId);
       if (watchdogTimer) clearTimeout(watchdogTimer);
       activeAbortControllerRef.current = null;
@@ -1136,7 +1218,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
       isSendingRef.current = false;
       setStatusLog('');
     }
-  };
+  }
 
   return (
     <div 
@@ -1166,6 +1248,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
             key={msg.id}
             message={msg}
             messageIndex={idx}
+            isStreaming={msg.id === streamingAssistantIdRef.current}
             onSelectInjuryPrompt={handleSelectInjuryPrompt}
             onEditMessage={handleEditMessage}
             onRegenerateResponse={handleRegenerateResponse}
@@ -1477,31 +1560,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
               title={`Volumen detectado: ${audioVolume}%`}
             >
               {/* Dynamic Animated Waveform Bars */}
-              <div className="flex items-center gap-[3px] h-5 px-0.5" aria-hidden="true">
-                {waveformBars.map((bar, idx) => {
-                  const isActiveLevel = audioVolume > 5;
-                  const barHeight = isActiveLevel 
-                    ? Math.max(4, Math.round((bar / 100) * 18)) 
-                    : 4;
-                  return (
-                    <span
-                      key={idx}
-                      className="w-1 rounded-full transition-all duration-75"
-                      style={{
-                        height: `${barHeight}px`,
-                        backgroundColor: audioVolume > 50
-                          ? '#34d399' // emerald-400
-                          : audioVolume > 15
-                            ? '#10b981' // emerald-500
-                            : '#065f46', // emerald-800
-                        boxShadow: audioVolume > 15 
-                          ? '0 0 6px rgba(52,211,153,0.6)' 
-                          : 'none',
-                      }}
-                    />
-                  );
-                })}
-              </div>
+              <VoiceVisualizer bars={waveformBars} volume={audioVolume} />
 
               {/* Volume Level Indicator & Numerical Readout */}
               <div className="flex items-center gap-1.5 pl-1.5 border-l border-emerald-500/30">

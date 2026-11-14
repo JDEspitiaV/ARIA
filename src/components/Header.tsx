@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShieldCheck, Database, AlertTriangle, CheckCircle2, LogOut, Zap, Menu, BookOpen, Calendar } from 'lucide-react';
+import { ShieldCheck, Database, AlertTriangle, CheckCircle2, LogOut, Zap, Menu, BookOpen, Calendar, User, Target, HeartPulse } from 'lucide-react';
 import { AthleteProfile, OnboardingGateDecision, PeriodizationContext } from '../types';
 
 /**
@@ -24,6 +24,9 @@ interface HeaderProps {
   onOpenCoachMethodology?: () => void;
   onOpenEventStandards?: () => void;
   onOpenPeriodization?: () => void;
+  onOpenProfile?: () => void;
+  onOpenGoals?: () => void;
+  onOpenFemaleHealth?: () => void;
   onToggleSidebar?: () => void;
   onSignOut?: () => void;
 }
@@ -38,6 +41,9 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenCoachMethodology,
   onOpenEventStandards,
   onOpenPeriodization,
+  onOpenProfile,
+  onOpenGoals,
+  onOpenFemaleHealth,
   onToggleSidebar,
   onSignOut
 }) => {
@@ -149,6 +155,49 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Database className="w-3 h-3 text-cyan-400" />
               <span>EVENT STANDARDS</span>
+            </button>
+          )}
+
+          {/* Athlete Profile Modal Trigger */}
+          {onOpenProfile && (
+            <button
+              id="athlete-profile-btn"
+              onClick={onOpenProfile}
+              className="px-2.5 py-1 rounded text-[11px] font-mono border border-emerald-700/80 bg-zinc-900 hover:bg-zinc-800 text-emerald-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              title="Ver y editar Mi Perfil Deportivo, PBs y Vida Deportiva"
+            >
+              <User className="w-3 h-3 text-emerald-400" />
+              <span>MI PERFIL</span>
+            </button>
+          )}
+
+          {/* Athletic Goals Modal Trigger */}
+          {onOpenGoals && (
+            <button
+              id="goals-modal-btn"
+              onClick={onOpenGoals}
+              className="px-2.5 py-1 rounded text-[11px] font-mono border border-cyan-800/80 bg-cyan-950/50 hover:bg-cyan-900/60 text-cyan-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              title="Ver y gestionar Metas Deportivas"
+            >
+              <Target className="w-3 h-3 text-cyan-400" />
+              <span>METAS</span>
+            </button>
+          )}
+
+          {/* Female Health Modal Trigger (Strictly Sex-Gated to FEMALE) */}
+          {athlete.anthropometrics?.sex === 'FEMALE' && onOpenFemaleHealth && (
+            <button
+              id="female-health-btn"
+              onClick={onOpenFemaleHealth}
+              className={`px-2.5 py-1 rounded text-[11px] font-mono border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                athlete.femaleHealth?.enabled
+                  ? 'border-rose-700/80 bg-rose-950/60 hover:bg-rose-900/70 text-rose-200'
+                  : 'border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-300'
+              }`}
+              title="Salud Femenina &amp; Ciclo (Opcional)"
+            >
+              <HeartPulse className="w-3 h-3 text-rose-400" />
+              <span>SALUD F</span>
             </button>
           )}
 

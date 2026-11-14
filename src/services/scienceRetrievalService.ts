@@ -1,3 +1,5 @@
+import { sessionCache } from './sessionCacheService';
+
 function logSciNotice(source: string, error: any) {
   const name = error?.name || '';
   if (name === 'TimeoutError' || name === 'AbortError') {
@@ -136,7 +138,7 @@ export async function fetchPubMedLiteratureRaw(query: string): Promise<Literatur
     const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${encodeURIComponent(query)}&retmode=json&retmax=6`;
     const searchRes = await fetch(searchUrl, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     if (!searchRes.ok) return [];
     
@@ -147,7 +149,7 @@ export async function fetchPubMedLiteratureRaw(query: string): Promise<Literatur
     const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${ids.join(',')}&retmode=json&version=2`;
     const summaryRes = await fetch(summaryUrl, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     if (!summaryRes.ok) return [];
 
@@ -190,7 +192,7 @@ export async function fetchOpenAlexLiteratureRaw(query: string): Promise<Literat
     const url = `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per_page=6`;
     const response = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     if (!response.ok) return [];
 
@@ -237,7 +239,7 @@ export async function fetchEuropePMCLiteratureRaw(query: string): Promise<Litera
     const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(query)}&format=json&pageSize=6&resultType=lite`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1200)
+      signal: AbortSignal.timeout(1500)
     });
     if (!res.ok) return [];
 
@@ -277,7 +279,7 @@ export async function fetchCrossrefLiteratureRaw(query: string): Promise<Literat
       headers: { 
         'User-Agent': `STRIDES-Engine/1.0 (mailto:${mailto})` 
       },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     
     if (!res.ok) return [];
@@ -324,7 +326,7 @@ export async function fetchCoreLiteratureRaw(query: string): Promise<LiteratureI
         'Authorization': `Bearer ${apiKey}`,
         'User-Agent': 'STRIDES-Engine/1.0'
       },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
 
     if (!res.ok) return [];
@@ -356,7 +358,7 @@ export async function fetchArxivLiteratureRaw(query: string): Promise<Literature
     const url = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=0&max_results=5`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     if (!res.ok) return [];
 
@@ -406,7 +408,7 @@ export async function fetchOpenReviewLiteratureRaw(query: string): Promise<Liter
     const url = `https://api2.openreview.net/notes?content.title=${encodeURIComponent(query)}&limit=4`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     if (!res.ok) return [];
 
@@ -443,7 +445,7 @@ export async function fetchBmcDoajLiteratureRaw(query: string): Promise<Literatu
     const url = `https://doaj.org/api/search/articles/${encodeURIComponent(query)}?pageSize=5`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     if (!res.ok) return [];
 
@@ -485,7 +487,7 @@ export async function fetchClinicalTrialsRaw(query: string): Promise<LiteratureI
     const url = `https://clinicaltrials.gov/api/v2/studies?query.term=${encodeURIComponent(query)}&pageSize=5`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(4000)
+      signal: AbortSignal.timeout(1500)
     });
     if (!res.ok) return [];
 
@@ -527,7 +529,7 @@ export async function fetchClinicalTrialsRaw(query: string): Promise<LiteratureI
  */
 
 const CACHE_TTL = 3 * 24 * 60 * 60 * 1000; // 3 days
-const memoryCache = new Map<string, { timestamp: number, data: LiteratureItem[] }>();
+export const memoryCache = new Map<string, { timestamp: number, data: LiteratureItem[] }>();
 const inFlightRequests = new Map<string, Promise<LiteratureItem[]>>();
 
 export async function fetchAllScientificLiteratureRaw(query: string): Promise<LiteratureItem[]> {
@@ -714,4 +716,60 @@ export async function getWeighedScientificContext(query: string): Promise<string
   return filtered
     .map(doc => `[${doc.source}] ${doc.belowThreshold ? '[Below-Threshold, Best Available] ' : ''}${doc.title} (${doc.year}). ${doc.doi ? `DOI: ${doc.doi} | ` : ''}Score: ${doc.score}`)
     .join('\n');
+}
+
+/**
+ * Resolves a normalized per-event or per-domain cache bucket key.
+ */
+export function resolveScienceBucketKey(eventOrDomain: string): string {
+  const cleaned = (eventOrDomain || '').toLowerCase().trim();
+  if (/sprint|100m|200m|400m|60m|hurdle|valla|track|velocity|acelerac|performance/i.test(cleaned)) {
+    return 'science_bucket_sprints';
+  }
+  const slug = cleaned.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+  return `science_bucket_${slug || 'sprints'}`;
+}
+
+/**
+ * Sequentially warms science bucket caches at server boot with a 500ms delay between queries
+ * so external APIs are never hammered simultaneously. Never throws.
+ */
+export async function warmScienceBucketCache(delayMs: number = 500): Promise<void> {
+  const allQueries: ScientificQueryConfig[] = [
+    ...PERFORMANCE_QUERIES,
+    ...LONGEVITY_SKELETAL_QUERIES
+  ];
+
+  for (let i = 0; i < allQueries.length; i++) {
+    const q = allQueries[i];
+    const bucketKey = q.domain === 'performance'
+      ? 'science_bucket_sprints'
+      : `science_bucket_${q.domain}`;
+
+    try {
+      const papers = await fetchAllScientificLiteratureRaw(q.query);
+      const taggedPapers = papers.map(p => ({ ...p, domain: p.domain || q.domain, refreshCycle: q.refreshCycle }));
+      const existing = sessionCache.getStale<LiteratureItem[]>(bucketKey) || [];
+      const merged = deduplicateLiterature([...existing, ...taggedPapers]);
+
+      sessionCache.set(bucketKey, merged);
+      memoryCache.set(bucketKey, { timestamp: Date.now(), data: merged });
+
+      // Also cross-populate science_bucket_sprints when a longevity/skeletal query pertains to sprint/track
+      if (bucketKey !== 'science_bucket_sprints' && /sprint|track|achilles|hamstring/i.test(q.query)) {
+        const sprintExisting = sessionCache.getStale<LiteratureItem[]>('science_bucket_sprints') || [];
+        const sprintMerged = deduplicateLiterature([...sprintExisting, ...taggedPapers]);
+        sessionCache.set('science_bucket_sprints', sprintMerged);
+        memoryCache.set('science_bucket_sprints', { timestamp: Date.now(), data: sprintMerged });
+      }
+
+      console.log(`[WarmCache] Bucket ${bucketKey} warmed with ${merged.length} papers`);
+    } catch (err: any) {
+      console.warn(`[WarmCache] Failed warming bucket ${bucketKey} (${q.query}):`, err?.message || err);
+    }
+
+    if (i < allQueries.length - 1 && delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
 }

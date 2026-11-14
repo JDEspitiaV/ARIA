@@ -115,7 +115,7 @@ export async function streamChat({
       throw new Error('Client aborted request');
     }
 
-    const maxAttempts = 2; // 1 attempt + 1 retry on 429/5xx
+    const maxAttempts = 1; // The fallback model (LLM_FALLBACK_MODEL) already provides resilience
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) {
         throw new Error('Client aborted request');
@@ -128,7 +128,7 @@ export async function streamChat({
 
       const controller = new AbortController();
       let timedOut = false;
-      const firstChunkTimeoutMs = Number(process.env.LLM_FIRST_CHUNK_TIMEOUT_MS) || 60000; // 60-second timeout for first chunk to allow slow/heavy models to respond
+      const firstChunkTimeoutMs = Number(process.env.LLM_FIRST_CHUNK_TIMEOUT_MS) || 15000;
 
       let timeoutId: NodeJS.Timeout | null = setTimeout(() => {
         if (!yieldedAnyChunk) {

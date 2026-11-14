@@ -17,10 +17,15 @@ class SessionCacheManager {
     if (!entry) return null;
 
     if (Date.now() - entry.timestamp > this.DEFAULT_TTL_MS) {
-      this.cache.delete(key);
       return null;
     }
 
+    return entry.data as T;
+  }
+
+  getStale<T>(key: string): T | null {
+    const entry = this.cache.get(key);
+    if (!entry) return null;
     return entry.data as T;
   }
 

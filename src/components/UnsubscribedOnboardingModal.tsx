@@ -6,7 +6,9 @@ import {
   THROW_IMPLEMENT_STANDARDS, 
   TrackDiscipline, 
   DetailedInjuryReport,
-  PowerRecord
+  PowerRecord,
+  PersonalBestDetail,
+  FemaleHealthProfile
 } from '../types';
 import { updateAthleteProfile } from '../lib/firebase';
 import { 
@@ -21,7 +23,8 @@ import {
   Trash2,
   Lock,
   Check,
-  X
+  X,
+  HeartPulse
 } from 'lucide-react';
 
 /**
@@ -78,6 +81,17 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
 
   // Step 3: Specialized Data (PBs & Gym PRs)
   const [pbs, setPbs] = useState<Record<string, string>>(athlete.personalBests || {});
+  const [pbDates, setPbDates] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    if (athlete.personalBestDetails) {
+      for (const [disc, detail] of Object.entries(athlete.personalBestDetails)) {
+        if (detail?.date && detail.date !== 'unknown') {
+          initial[disc] = detail.date;
+        }
+      }
+    }
+    return initial;
+  });
   const [squatPr, setSquatPr] = useState<number>(
     athlete.powerRecords?.find(r => r.liftName === 'Back Squat')?.maxKg || 140
   );
@@ -87,6 +101,22 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
   const [benchPr, setBenchPr] = useState<number>(
     athlete.powerRecords?.find(r => r.liftName === 'Bench Press')?.maxKg || 100
   );
+
+  // Step 2.5 (FEMALE-only, strictly opt-in): Female Health
+  const [fhEnabled, setFhEnabled] = useState<boolean>(Boolean(athlete.femaleHealth?.enabled));
+  const [fhMenarche, setFhMenarche] = useState<string>(
+    athlete.femaleHealth?.ageAtMenarche ? String(athlete.femaleHealth.ageAtMenarche) : ''
+  );
+  const [fhRegularity, setFhRegularity] = useState<NonNullable<FemaleHealthProfile['cycleRegularity']>>(
+    athlete.femaleHealth?.cycleRegularity || 'regular'
+  );
+  const [fhCycleLength, setFhCycleLength] = useState<string>(
+    String(athlete.femaleHealth?.averageCycleLengthDays ?? 28)
+  );
+  const [fhLastPeriodStart, setFhLastPeriodStart] = useState<string>(
+    athlete.femaleHealth?.lastPeriodStart || ''
+  );
+  const [fhError, setFhError] = useState<string | null>(null);
 
   // Step 4: Structured Injury History & Explicit "No Injuries" State
   const [injuries, setInjuries] = useState<DetailedInjuryReport[]>(
@@ -170,6 +200,44 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
 
     const parsedInseam = typeof inseamCm === 'number' && inseamCm > 0 ? inseamCm : null;
 
+    const personalBestDetailsPayload: Record<string, PersonalBestDetail> = {
+      ...(athlete.personalBestDetails || {})
+    };
+    for (const disc of selectedDisciplines) {
+      const mark = (pbs[disc] || '').trim();
+      if (mark) {
+        personalBestDetailsPayload[disc] = {
+          ...(personalBestDetailsPayload[disc] || {}),
+          mark,
+          date: pbDates[disc] || 'unknown',
+          source: 'manual'
+        };
+      }
+    }
+
+    const shouldIncludeFemaleHealth = !isPartial && sex === 'FEMALE' && fhEnabled === true;
+    const parsedCycleLen = Number(fhCycleLength);
+    const femaleHealthPayload: FemaleHealthProfile | undefined = shouldIncludeFemaleHealth
+      ? {
+          enabled: true,
+          privacyMode: athlete.femaleHealth?.privacyMode || 'private',
+          consentToCoachView: athlete.femaleHealth?.consentToCoachView ?? false,
+          ...(fhMenarche.trim() && Number.isFinite(Number(fhMenarche))
+            ? { ageAtMenarche: parseInt(fhMenarche, 10) }
+            : {}),
+          cycleRegularity: fhRegularity,
+          averageCycleLengthDays:
+            Number.isFinite(parsedCycleLen) && parsedCycleLen >= 15 && parsedCycleLen <= 60
+              ? Math.round(parsedCycleLen)
+              : 28,
+          ...(fhLastPeriodStart ? { lastPeriodStart: fhLastPeriodStart } : {}),
+          ...(fhRegularity === 'amenorrhea'
+            ? { redSFlags: { ...(athlete.femaleHealth?.redSFlags || {}), menstrualDysfunction: true } }
+            : {}),
+          updatedAt: new Date().toISOString()
+        }
+      : undefined;
+
     const updates: Partial<AthleteProfile> = isPartial 
       ? {
           // PARTIAL FLOW: Updates injury history and sets injuryHistoryReviewed
@@ -186,7 +254,7 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
           } : {})
         }
       : {
-          // FULL FLOW: Updates all 4 stepped modules
+          // FULL FLOW: Updates all stepped modules (femaleHealth strictly opt-in)
           role,
           targetEvents: selectedDisciplines,
           onboardingComplete: true,
@@ -199,6 +267,8 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
             sex
           },
           personalBests: pbs,
+          ...(Object.keys(personalBestDetailsPayload).length > 0 ? { personalBestDetails: personalBestDetailsPayload } : {}),
+          ...(femaleHealthPayload ? { femaleHealth: femaleHealthPayload } : {}),
           powerRecords: powerRecordsPayload,
           injuryHistory: injuries,
           activeInjuries: activeInjuriesList,
@@ -251,6 +321,9 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
               <div className="hidden sm:flex items-center gap-1.5 font-mono text-xs text-zinc-400">
                 <span className={`px-2 py-1 rounded ${step === 1 ? 'bg-emerald-500 text-zinc-950 font-bold' : 'bg-zinc-800'}`}>1</span>
                 <span className={`px-2 py-1 rounded ${step === 2 ? 'bg-emerald-500 text-zinc-950 font-bold' : 'bg-zinc-800'}`}>2</span>
+                {sex === 'FEMALE' && (
+                  <span className={`px-2 py-1 rounded ${step === 2.5 ? 'bg-rose-500 text-zinc-950 font-bold' : 'bg-zinc-800'}`}>2.5</span>
+                )}
                 <span className={`px-2 py-1 rounded ${step === 3 ? 'bg-emerald-500 text-zinc-950 font-bold' : 'bg-zinc-800'}`}>3</span>
                 <span className={`px-2 py-1 rounded ${step === 4 ? 'bg-emerald-500 text-zinc-950 font-bold' : 'bg-zinc-800'}`}>4</span>
               </div>
@@ -422,12 +495,158 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setStep(3)}
+                  onClick={() => setStep(sex === 'FEMALE' ? 2.5 : 3)}
                   className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-mono font-bold text-xs uppercase tracking-wider flex items-center gap-2"
                 >
-                  <span>Continue to Specialized Data</span>
+                  <span>{sex === 'FEMALE' ? 'Continue (Optional Health)' : 'Continue to Specialized Data'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2.5: Salud Femenina (Opcional — Strictly FEMALE & Opt-In) */}
+          {!isPartial && sex === 'FEMALE' && step === 2.5 && (
+            <div className="space-y-4 animate-fadeIn">
+              <div className="p-4 rounded-xl bg-zinc-950 border border-rose-500/30 space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs font-bold text-rose-400 uppercase tracking-wider flex items-center gap-2">
+                      <HeartPulse className="w-4 h-4" />
+                      <span>Step 2.5: Salud Femenina (Opcional)</span>
+                    </h3>
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      Este paso es completamente opcional y privado. Si prefieres omitirlo, tus entrenamientos funcionarán exactamente igual sin inyección de datos hormonales.
+                    </p>
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-zinc-900 border border-zinc-800 cursor-pointer">
+                  <span className="text-xs text-zinc-200 font-bold">
+                    ¿Deseas activar el seguimiento básico de ciclo menstrual?
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={fhEnabled}
+                    onChange={(e) => {
+                      setFhEnabled(e.target.checked);
+                      setFhError(null);
+                    }}
+                    className="h-4 w-4 accent-rose-500"
+                  />
+                </label>
+
+                {fhEnabled && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block text-zinc-400 text-[11px] mb-1">
+                        Regularidad del ciclo
+                      </label>
+                      <select
+                        value={fhRegularity}
+                        onChange={(e) => setFhRegularity(e.target.value as any)}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-rose-400 focus:outline-none"
+                      >
+                        <option value="regular">Regular</option>
+                        <option value="irregular">Irregular</option>
+                        <option value="oligomenorrhea">Oligomenorrea (&gt;35d)</option>
+                        <option value="amenorrhea">Amenorrea (&gt;=3 meses sin regla)</option>
+                        <option value="perimenopause">Perimenopausia</option>
+                        <option value="prefer_not_to_say">Prefiero no indicar</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-zinc-400 text-[11px] mb-1">
+                        Duración promedio (días, 15–60)
+                      </label>
+                      <input
+                        type="number"
+                        min={15}
+                        max={60}
+                        value={fhCycleLength}
+                        onChange={(e) => {
+                          setFhCycleLength(e.target.value);
+                          setFhError(null);
+                        }}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-rose-400 focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-zinc-400 text-[11px] mb-1">
+                        Inicio del último periodo (opcional)
+                      </label>
+                      <input
+                        type="date"
+                        value={fhLastPeriodStart}
+                        onChange={(e) => setFhLastPeriodStart(e.target.value)}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-rose-400 focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-zinc-400 text-[11px] mb-1">
+                        Edad de menarquia (opcional)
+                      </label>
+                      <input
+                        type="number"
+                        min={8}
+                        max={25}
+                        placeholder="Ej. 13"
+                        value={fhMenarche}
+                        onChange={(e) => setFhMenarche(e.target.value)}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-rose-400 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {fhError && (
+                  <p className="text-[11px] text-rose-400 font-bold">{fhError}</p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStep(2)}
+                  className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-mono text-xs flex items-center gap-2"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back</span>
+                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFhEnabled(false);
+                      setFhError(null);
+                      setStep(3);
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 font-mono text-xs"
+                  >
+                    Prefiero no responder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const len = fhCycleLength.trim() ? Number(fhCycleLength) : 28;
+                      if (!Number.isFinite(len) || len < 15 || len > 60) {
+                        setFhError('La duración promedio del ciclo debe estar entre 15 y 60 días.');
+                        return;
+                      }
+                      setFhEnabled(true);
+                      setFhError(null);
+                      setStep(3);
+                    }}
+                    className="px-5 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-zinc-950 font-mono font-bold text-xs flex items-center gap-2"
+                  >
+                    <span>Continuar con salud femenina</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -445,15 +664,24 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
                   <div className="text-[11px] text-zinc-400 mb-2">Track & Field Competition PBs / Marks for Selected Events:</div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {selectedDisciplines.map(disc => (
-                      <div key={disc}>
-                        <label className="block text-zinc-400 text-[11px] mb-1">{disc} Personal Best (Time/Mark)</label>
-                        <input
-                          type="text"
-                          value={pbs[disc] || ''}
-                          onChange={(e) => setPbs({ ...pbs, [disc]: e.target.value })}
-                          placeholder={disc.includes('Jump') || disc.includes('Put') || disc.includes('Discus') ? 'e.g. 7.92m / 18.50m' : 'e.g. 10.20s / 46.50s'}
-                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-cyan-500 focus:outline-none"
-                        />
+                      <div key={disc} className="space-y-1">
+                        <label className="block text-zinc-400 text-[11px]">{disc} Personal Best (Time/Mark & Optional Date)</label>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={pbs[disc] || ''}
+                            onChange={(e) => setPbs({ ...pbs, [disc]: e.target.value })}
+                            placeholder={disc.includes('Jump') || disc.includes('Put') || disc.includes('Discus') ? 'e.g. 7.92m / 18.50m' : 'e.g. 10.20s / 46.50s'}
+                            className="flex-1 min-w-0 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-cyan-500 focus:outline-none"
+                          />
+                          <input
+                            type="date"
+                            value={pbDates[disc] || ''}
+                            onChange={(e) => setPbDates({ ...pbDates, [disc]: e.target.value })}
+                            title="Optional PB date"
+                            className="w-32 shrink-0 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1.5 text-zinc-300 text-[11px] focus:border-cyan-500 focus:outline-none"
+                          />
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -496,7 +724,7 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
               <div className="flex justify-between">
                 <button
                   type="button"
-                  onClick={() => setStep(2)}
+                  onClick={() => setStep(sex === 'FEMALE' ? 2.5 : 2)}
                   className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-mono text-xs flex items-center gap-2"
                 >
                   <ArrowLeft className="w-4 h-4" />
