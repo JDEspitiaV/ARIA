@@ -32,7 +32,8 @@ import {
   AthletePeriodizationPlan,
   CompetitionCalendar,
   PeriodizationContext,
-  InferredTrainingContext
+  InferredTrainingContext,
+  getPrimaryTargetEvent
 } from './types';
 import { 
   calculatePeriodizationContext, 
@@ -453,7 +454,7 @@ export default function App() {
   // Called by ChatContainer when a user sends a message but no thread exists
   const handleRequireThread = async (greetingMsgToSave?: ChatMessage): Promise<string> => {
     if (!athlete) throw new Error("No athlete found");
-    const targetDiscipline = athlete.targetEvents?.[0] || 'Tactical Session';
+    const targetDiscipline = getPrimaryTargetEvent(athlete.targetEvents) || 'Tactical Session';
     const sessionCount = threads.length + 1;
     const newThread = await createChatThread(athlete.id, `${targetDiscipline} #${sessionCount}`);
     setThreads(prev => [newThread, ...prev]);
@@ -538,7 +539,7 @@ export default function App() {
 
   if (connectionError) {
     return (
-      <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center p-6 text-center">
+      <div className="min-h-[100dvh] bg-zinc-950 flex flex-col items-center justify-center p-6 text-center">
         <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center mb-4 text-amber-400">
           <WifiOff className="w-8 h-8" />
         </div>
@@ -564,7 +565,7 @@ export default function App() {
   // Strict loading gate: blocks rendering until Auth and Firestore profile read have completely resolved
   if (isProfileLoading || !authInitialized || currentUser === undefined) {
     return (
-      <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center font-sans">
+      <div className="min-h-[100dvh] bg-zinc-950 flex flex-col items-center justify-center font-sans">
         <div className="flex items-center gap-3 text-emerald-400 font-mono text-sm">
           <div className="w-4 h-4 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin" />
           <span>STRIDES High-Performance Engine Initializing...</span>
@@ -574,15 +575,15 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans selection:bg-emerald-500 selection:text-zinc-950">
+    <div className="h-[100dvh] min-h-[100dvh] bg-zinc-950 text-zinc-100 flex flex-col overflow-hidden font-sans selection:bg-emerald-500 selection:text-zinc-950">
 
       {/* Step 1: Authentication Gate (Only when unauthenticated after auth check completes) */}
       {currentUser === null && authInitialized && showAuthModal && (
         <AuthModal onAuthenticated={handleAuthenticated} />
       )}
 
-      {/* Step 2: Stepped / Gated Onboarding Modal (Rendered only for authenticated athlete needing calibration) */}
-      {currentUser && !showAuthModal && showOnboardingModal && athlete && !isProfileLoading && athlete.onboardingComplete !== true && (
+      {/* Step 2: Stepped / Gated Onboarding Modal (Rendered when showOnboardingModal is active, including Edit Injuries flow) */}
+      {currentUser && !showAuthModal && showOnboardingModal && athlete && !isProfileLoading && (
         <UnsubscribedOnboardingModal
           athlete={athlete}
           mode={onboardingMode === 'none' ? 'partial' : onboardingMode}
@@ -678,7 +679,7 @@ export default function App() {
       )}
 
       {/* Main Layout: Chat Thread Sidebar + Unified Chat Interface */}
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex overflow-hidden">
         {athlete && !isProfileLoading && (
           <ChatThreadSidebar
             threads={threads}
@@ -697,7 +698,7 @@ export default function App() {
           />
         )}
 
-        <main className="flex-1 flex flex-col min-w-0 bg-zinc-950">
+        <main className="flex-1 min-h-0 flex flex-col min-w-0 bg-zinc-950">
           {athlete && !isProfileLoading ? (
             <ChatContainer
               athlete={athlete}

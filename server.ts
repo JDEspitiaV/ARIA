@@ -1,4 +1,5 @@
 import express from "express";
+import cors from "cors";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
@@ -8,6 +9,7 @@ import { createServer as createViteServer } from "vite";
 import { streamChat, generateJson, StreamResult } from "./src/services/llmProvider";
 import { GoogleGenAI } from "@google/genai";
 import * as XLSX from "xlsx";
+import mammoth from "mammoth";
 import { 
   fetchAllScientificLiteratureRaw, 
   weighScientificLiterature,
@@ -39,7 +41,8 @@ import {
   calculatePeriodizationContext,
   formatPeriodizationPromptContext
 } from "./src/services/periodizationService";
-import { AthleteProfile, AthletePeriodizationPlan, CompetitionCalendar, InferredTrainingContext, Goal, FemaleHealthProfile } from "./src/types";
+import { AthleteProfile, AthletePeriodizationPlan, CompetitionCalendar, InferredTrainingContext, Goal, FemaleHealthProfile, VideoAnalysisRecord, getPrimaryTargetEvent } from "./src/types";
+import { predictProbabilisticPBs, type AriaStrategyPayload } from "./src/lib/predictor/pbPredictor";
 import {
   computeProgress,
   checkAutoAchievement,
@@ -51,10 +54,6 @@ import {
   getConditionalRetrievalQueries,
   isValidCycleLength
 } from "./src/services/femaleHealthService";
-import {
-  formatBodyComposition,
-  formatBodyMeasurements
-} from "./src/lib/bodyCompositionCalc";
 import { uploadToCloudinary, destroyFromCloudinary } from "./src/services/cloudinaryService";
 import { sessionCache } from "./src/services/sessionCacheService";
 import appletConfig from "./firebase-applet-config.json";
@@ -222,7 +221,14 @@ async function extractDocumentWithGemini(
   }
   cleanBase64 = cleanBase64.trim();
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build'
+      }
+    }
+  });
   const prompt = `Actúa como ARIA, el sistema de inteligencia biomecánica de élite para atletismo de STRIDES.
 Analiza con máxima precisión técnica este documento o gráfica adjunta ("${fileName}").
 
@@ -253,11 +259,12 @@ REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
     }
   ];
 
-      // gemini-1.5-flash was retired at the end of 2025; use 2.5-flash
+      // gemini-1.5-flash and gemini-2.0-flash are retired/unsupported; use gemini-4-hydrogen
+      const timeoutMs = mimeType.startsWith('video/') ? 45000 : 15000;
       let timeoutId: NodeJS.Timeout | null = null;
       let abortListener: (() => void) | null = null;
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error('Gemini extraction timeout (15s)')), 15000);
+        timeoutId = setTimeout(() => reject(new Error(`Gemini extraction timeout (${Math.round(timeoutMs / 1000)}s)`)), timeoutMs);
         if (signal) {
           abortListener = () => reject(new Error('Gemini extraction aborted by client'));
           signal.addEventListener('abort', abortListener, { once: true });
@@ -266,9 +273,8 @@ REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
       try {
         const response: any = await Promise.race([
           ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents,
-            config: { temperature: 0.1 }
+            model: 'gemini-4-hydrogen',
+            contents
           }),
           timeoutPromise
         ]);
@@ -400,12 +406,19 @@ const SUPPORTED_DOCUMENT_MIMES = new Set([
   'application/pdf',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/rtf',
+  'text/rtf',
+  'text/html',
   'text/csv',
   'text/plain',
   'image/jpeg',
   'image/png',
   'image/webp',
-  'image/gif'
+  'image/gif',
+  'video/mp4',
+  'video/quicktime',
+  'video/webm'
 ]);
 
 function resolveMimeType(fileName: string, detectedMime?: string): string {
@@ -413,18 +426,26 @@ function resolveMimeType(fileName: string, detectedMime?: string): string {
   if (lower.endsWith('.pdf')) return 'application/pdf';
   if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   if (lower.endsWith('.xls')) return 'application/vnd.ms-excel';
+  if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (lower.endsWith('.rtf')) return 'application/rtf';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
   if (lower.endsWith('.csv')) return 'text/csv';
   if (lower.endsWith('.txt')) return 'text/plain';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.webm')) return 'video/webm';
   return detectedMime || 'application/octet-stream';
 }
 
 // Auth Middleware
 const authMiddleware = async (req: any, res: any, next: any) => {
+  if (req.method === 'OPTIONS') return next();
   if (req.path === '/aria/health') return next();
+  if (req.path === '/aria/athlete-hud') return next();
   if (req.path.startsWith('/cron/')) {
     const expectedSecret = process.env.CRON_SECRET;
     const providedSecret = req.headers['x-cron-secret'];
@@ -446,6 +467,7 @@ const authMiddleware = async (req: any, res: any, next: any) => {
     if (!adminAuth) throw new Error('Firebase Admin Auth not initialized');
     const decodedToken = await adminAuth.verifyIdToken(token);
     req.uid = decodedToken.uid;
+    req.bearerToken = token;
     next();
   } catch (e) {
     res.status(401).json({ error: 'Unauthorized' });
@@ -559,8 +581,12 @@ async function saveInferredTrainingContextBackend(athleteId: string, context: In
 }
 
 const app = express();
-// Increase body size limit for base64 file payloads during Cloudinary staging
-app.use(express.json({ limit: '25mb' }));
+
+// Temporary AI Studio development CORS configuration allowing cross-origin STRIDES requests
+app.use(cors({ origin: '*' }));
+
+// Increase body size limit for base64 media & file payloads during upload/multimodal processing
+app.use(express.json({ limit: '50mb' }));
 
 app.use('/api', authMiddleware);
 
@@ -632,38 +658,664 @@ app.post("/api/upload", async (req, res) => {
 });
 
 
-app.post("/api/context/preload", async (req, res) => {
-  try {
-    const { athleteProfile, activeThreadId } = req.body;
-    if (!athleteProfile || !athleteProfile.id) {
-      return res.status(400).json({ error: "Missing valid athlete profile payload." });
-    }
-
-    const primaryEvent = athleteProfile.targetEvents?.[0] || "Track and Field Sprint Biomechanics";
-    const cacheKey = `baseline_${primaryEvent}`;
-
-    if (!sessionCache.has(`${cacheKey}_lit`)) {
-      const [scientificRaw, coachingMedia] = await Promise.all([
-        fetchAllScientificLiteratureRaw(`${primaryEvent} kinematics mechanics force`),
-        fetchCoachingMediaMethodology(`${primaryEvent} drill cueing`)
-      ]);
-      sessionCache.set(`${cacheKey}_lit`, scientificRaw);
-      sessionCache.set(`${cacheKey}_media`, coachingMedia);
-      console.log(`[SessionCache] Baseline discipline context primed for: ${primaryEvent}`);
-    }
-
-    res.json({ success: true, message: "Baseline discipline context primed in cache." });
-  } catch (err) {
-    console.error("Preload error:", err);
-    res.status(500).json({ error: "Preload failed." });
-  }
-});
-
 app.get("/api/aria/health", (req, res) => {
   res.json({
     system: "ARIA Real-Time Athletic Intelligence Pipeline",
     status: "operational"
   });
+});
+
+// ---------------------------------------------------------------------------
+// ARIA TACTICAL STRATEGY & PROBABILISTIC PB ENDPOINT (/api/aria/strategy)
+// ---------------------------------------------------------------------------
+const ARIA_STRATEGY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h cache TTL unless ?force=true
+
+const ARIA_STRATEGY_SYSTEM_PROMPT = `You are ARIA, an elite Track & Field sprint and performance biomechanics coach.
+Generate a single, minimalist, high-impact tactical coaching directive for the athlete's HUD.
+
+STRICT RULES:
+1. Output strictly valid JSON matching: { "strategy": string }. No extra keys, no markdown, no code fences.
+2. Tone: Direct, elite coach-to-athlete precision. Zero fluff, zero greetings, zero emojis, zero self-reference.
+3. Length: 1 to 2 concise sentences (maximum 45 words).
+4. Content: Anchor the directive to the athlete's exact primary event, biomechanical telemetry or kinetic bottlenecks, active injury constraints (if any), and phase focus leading into the projected PB trajectory.
+5. Never mention databases, algorithms, confidence percentages, or "based on your profile".`;
+
+function decodeFirestoreValue(val: any): any {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return val.stringValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('nullValue' in val) return null;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('arrayValue' in val) {
+    const values = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return values.map(decodeFirestoreValue);
+  }
+  if ('mapValue' in val) {
+    const fields = val.mapValue?.fields || {};
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function encodeFirestoreValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'string') return { stringValue: val };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map(encodeFirestoreValue) } };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) {
+        fields[k] = encodeFirestoreValue(v);
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function isValidStrategyPayload(raw: any): raw is AriaStrategyPayload {
+  return Boolean(
+    raw &&
+    typeof raw === 'object' &&
+    typeof raw.strategy === 'string' &&
+    raw.strategy.trim().length > 0 &&
+    typeof raw.cachedAt === 'string' &&
+    raw.shortTermPB &&
+    typeof raw.shortTermPB.event === 'string' &&
+    typeof raw.shortTermPB.predicted === 'string' &&
+    typeof raw.shortTermPB.confidence === 'number' &&
+    raw.longTermPB &&
+    typeof raw.longTermPB.event === 'string' &&
+    typeof raw.longTermPB.predicted === 'string' &&
+    typeof raw.longTermPB.confidence === 'number'
+  );
+}
+
+function sanitizeStrategyPayload(raw: AriaStrategyPayload): AriaStrategyPayload {
+  return {
+    strategy: raw.strategy.trim(),
+    shortTermPB: {
+      event: String(raw.shortTermPB.event),
+      predicted: String(raw.shortTermPB.predicted),
+      confidence: Math.round(Number(raw.shortTermPB.confidence))
+    },
+    longTermPB: {
+      event: String(raw.longTermPB.event),
+      predicted: String(raw.longTermPB.predicted),
+      confidence: Math.round(Number(raw.longTermPB.confidence))
+    },
+    cachedAt: String(raw.cachedAt)
+  };
+}
+
+function getFirestoreDocRestUrl(docPath: string): string {
+  const dbId = (appletConfig as any).firestoreDatabaseId || '(default)';
+  const cleanPath = docPath.replace(/^\/+/, '');
+  return `https://firestore.googleapis.com/v1/projects/${firebaseProjectId}/databases/${dbId}/documents/${cleanPath}`;
+}
+
+async function readAriaStrategyCache(uid: string, bearerToken?: string): Promise<AriaStrategyPayload | null> {
+  const memKey = `aria_strategy_${uid}`;
+  const memCached = sessionCache.get<AriaStrategyPayload>(memKey);
+
+  // 1. Try Firestore via caller's verified Firebase ID token (honors firestore.rules without Admin IAM)
+  if (bearerToken) {
+    try {
+      const restRes = await fetch(getFirestoreDocRestUrl(`users/${uid}/ariaStrategy/current`), {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${bearerToken}` },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (restRes.ok) {
+        const docJson = await restRes.json();
+        const decoded = decodeFirestoreValue({ mapValue: { fields: docJson?.fields || {} } });
+        if (isValidStrategyPayload(decoded)) {
+          const ageMs = Date.now() - new Date(decoded.cachedAt).getTime();
+          if (!Number.isFinite(ageMs) || ageMs <= ARIA_STRATEGY_CACHE_TTL_MS) {
+            const clean = sanitizeStrategyPayload(decoded);
+            sessionCache.set(memKey, clean);
+            return clean;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: fall through to adminDb / sessionCache
+    }
+  }
+
+  // 2. Fallback to Admin SDK if configured with IAM
+  if (adminDb) {
+    try {
+      const snap = await Promise.race([
+        adminDb.collection('users').doc(uid).collection('ariaStrategy').doc('current').get(),
+        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Strategy cache read timeout')), 1500))
+      ]);
+      const data = snap && (snap as any).exists ? (snap as any).data() : null;
+      if (isValidStrategyPayload(data)) {
+        const ageMs = Date.now() - new Date(data.cachedAt).getTime();
+        if (!Number.isFinite(ageMs) || ageMs <= ARIA_STRATEGY_CACHE_TTL_MS) {
+          const clean = sanitizeStrategyPayload(data);
+          sessionCache.set(memKey, clean);
+          return clean;
+        }
+      }
+    } catch {
+      // Non-fatal in Starter Tier / sandbox environments
+    }
+  }
+
+  if (memCached && isValidStrategyPayload(memCached)) {
+    return sanitizeStrategyPayload(memCached);
+  }
+  return null;
+}
+
+async function writeAriaStrategyCache(uid: string, payload: AriaStrategyPayload, bearerToken?: string): Promise<void> {
+  const clean = sanitizeStrategyPayload(payload);
+  sessionCache.set(`aria_strategy_${uid}`, clean);
+
+  // 1. Persist to Firestore (/users/{uid}/ariaStrategy/current) using caller's Bearer token
+  if (bearerToken) {
+    try {
+      const encoded = encodeFirestoreValue(clean);
+      const restRes = await fetch(getFirestoreDocRestUrl(`users/${uid}/ariaStrategy/current`), {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ fields: encoded.mapValue.fields }),
+        signal: AbortSignal.timeout(3000)
+      });
+      if (restRes.ok) {
+        return;
+      }
+    } catch {
+      // Fall through to adminDb
+    }
+  }
+
+  // 2. Fallback to Admin SDK if IAM is available
+  if (adminDb) {
+    try {
+      await Promise.race([
+        adminDb.collection('users').doc(uid).collection('ariaStrategy').doc('current').set(clean),
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Strategy cache write timeout')), 1500))
+      ]);
+    } catch {
+      // Non-fatal: already cached in sessionCache
+    }
+  }
+}
+
+async function loadStrategyInputsForAthlete(
+  targetUid: string,
+  bearerToken?: string,
+  bodyOverrides?: any
+): Promise<{ profile: AthleteProfile; videoAnalyses: VideoAnalysisRecord[] }> {
+  let profile: AthleteProfile | null = null;
+  let videoAnalyses: VideoAnalysisRecord[] = [];
+
+  // 1. Try Firestore REST with caller's verified Firebase ID token
+  if (bearerToken) {
+    try {
+      const [userRes, videosRes] = await Promise.all([
+        fetch(getFirestoreDocRestUrl(`users/${targetUid}`), {
+          headers: { Authorization: `Bearer ${bearerToken}` },
+          signal: AbortSignal.timeout(2500)
+        }),
+        fetch(`${getFirestoreDocRestUrl(`users/${targetUid}/videoAnalyses`)}?pageSize=5`, {
+          headers: { Authorization: `Bearer ${bearerToken}` },
+          signal: AbortSignal.timeout(2500)
+        })
+      ]);
+
+      if (userRes.ok) {
+        const docJson = await userRes.json();
+        const rawUser = decodeFirestoreValue({ mapValue: { fields: docJson?.fields || {} } });
+        if (rawUser && typeof rawUser === 'object') {
+          profile = normalizeProfile(targetUid, decryptProfileFields(rawUser)).profile;
+        }
+      }
+
+      if (videosRes.ok) {
+        const listJson = await videosRes.json();
+        const docs = Array.isArray(listJson?.documents) ? listJson.documents : [];
+        videoAnalyses = docs
+          .map((d: any) => decodeFirestoreValue({ mapValue: { fields: d?.fields || {} } }))
+          .filter((v: any) => v && typeof v === 'object') as VideoAnalysisRecord[];
+      }
+    } catch {
+      // Non-fatal: fall through to adminDb
+    }
+  }
+
+  // 2. Fallback to Admin SDK if profile still missing
+  if (!profile) {
+    try {
+      profile = await Promise.race([
+        getAthleteProfile(targetUid),
+        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Profile read timeout')), 1500))
+      ]);
+    } catch {
+      profile = null;
+    }
+  }
+
+  if (videoAnalyses.length === 0 && adminDb) {
+    try {
+      const snap = await Promise.race([
+        adminDb.collection('users').doc(targetUid).collection('videoAnalyses').limit(5).get(),
+        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Video read timeout')), 1500))
+      ]);
+      if (snap && Array.isArray((snap as any).docs)) {
+        videoAnalyses = (snap as any).docs.map((d: any) => d.data()) as VideoAnalysisRecord[];
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const baseProfile = profile || normalizeProfile(targetUid, {}).profile;
+  const bodyProfile = bodyOverrides?.athleteProfile && typeof bodyOverrides.athleteProfile === 'object'
+    ? decryptProfileFields(bodyOverrides.athleteProfile)
+    : {};
+
+  const mergedProfile: AthleteProfile = normalizeProfile(targetUid, {
+    ...baseProfile,
+    ...bodyProfile,
+    ...(Array.isArray(bodyOverrides?.targetEvents) ? { targetEvents: bodyOverrides.targetEvents } : {}),
+    ...(bodyOverrides?.personalBests && typeof bodyOverrides.personalBests === 'object'
+      ? { personalBests: { ...(baseProfile.personalBests || {}), ...bodyOverrides.personalBests } }
+      : {}),
+    ...(bodyOverrides?.personalBestDetails && typeof bodyOverrides.personalBestDetails === 'object'
+      ? { personalBestDetails: { ...(baseProfile.personalBestDetails || {}), ...bodyOverrides.personalBestDetails } }
+      : {})
+  }).profile;
+
+  const mergedAnalyses: VideoAnalysisRecord[] =
+    Array.isArray(bodyOverrides?.videoAnalyses) && bodyOverrides.videoAnalyses.length > 0
+      ? bodyOverrides.videoAnalyses
+      : videoAnalyses.length > 0
+        ? videoAnalyses
+        : Array.isArray(mergedProfile.videoAnalyses)
+          ? mergedProfile.videoAnalyses
+          : [];
+
+  return { profile: mergedProfile, videoAnalyses: mergedAnalyses };
+}
+
+async function handleAriaStrategy(req: any, res: any) {
+  try {
+    const uid = req.uid as string | undefined;
+    const bearerToken = req.bearerToken as string | undefined;
+
+    if (!uid) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const requestedAthleteId =
+      (typeof req.query?.athleteId === 'string' && req.query.athleteId.trim()) ||
+      (typeof req.body?.athleteId === 'string' && req.body.athleteId.trim()) ||
+      uid;
+
+    if (requestedAthleteId !== uid && !(await verifyAthleteAccess(uid, requestedAthleteId))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    const forceRefresh =
+      req.query?.force === 'true' ||
+      req.query?.force === '1' ||
+      req.body?.force === true;
+
+    if (!forceRefresh) {
+      const cached = await readAriaStrategyCache(requestedAthleteId, bearerToken);
+      if (cached) {
+        return res.json(cached);
+      }
+    }
+
+    const { profile, videoAnalyses } = await loadStrategyInputsForAthlete(
+      requestedAthleteId,
+      bearerToken,
+      req.method === 'POST' ? req.body : undefined
+    );
+
+    // Compute deterministic probabilistic PBs via pbPredictor.ts (never computed on frontend)
+    const prediction = predictProbabilisticPBs({
+      profile,
+      videoAnalyses
+    });
+
+    const requestedLang =
+      (typeof req.query?.lang === 'string' && req.query.lang.trim().toLowerCase()) ||
+      (typeof req.body?.lang === 'string' && req.body.lang.trim().toLowerCase()) ||
+      'en';
+
+    const languageInstruction = requestedLang.startsWith('es')
+      ? 'Respond in crisp coaching Spanish.'
+      : 'Respond in crisp coaching English.';
+
+    const llmUserPrompt = `${languageInstruction}
+Athlete Event: ${prediction.event}
+Category: ${prediction.category} | Experience: ${profile.yearsOfExperience !== undefined ? `${profile.yearsOfExperience} years` : 'Unspecified'}
+Current PB: ${prediction.currentMark || 'Baseline unrecorded'}
+Projected 3-Month PB: ${prediction.shortTermPB.predicted}
+Projected End-of-Category PB: ${prediction.longTermPB.predicted}
+Telemetry & Kinetic Flags: ${prediction.telemetrySummary}
+Active Injuries: ${profile.activeInjuries?.length ? profile.activeInjuries.join(', ') : 'None'}
+Active Goals: ${profile.goals?.filter((g) => g.status === 'active').map((g) => `${g.event} -> ${g.targetMark}`).join('; ') || 'None'}
+
+Return JSON: { "strategy": "..." }`;
+
+    let strategyText = prediction.fallbackStrategy;
+    try {
+      const llmResponse = await generateJson<{ strategy?: string }>({
+        system: ARIA_STRATEGY_SYSTEM_PROMPT,
+        user: llmUserPrompt,
+        timeoutMs: 12000
+      });
+
+      if (typeof llmResponse?.strategy === 'string' && llmResponse.strategy.trim().length >= 12) {
+        strategyText = llmResponse.strategy.trim().replace(/\s+/g, ' ').slice(0, 600);
+      }
+    } catch (llmErr: any) {
+      console.warn(`[ARIA Strategy] LLM fallback engaged for ${requestedAthleteId}:`, llmErr?.message || llmErr);
+    }
+
+    const payload: AriaStrategyPayload = {
+      strategy: strategyText,
+      shortTermPB: prediction.shortTermPB,
+      longTermPB: prediction.longTermPB,
+      cachedAt: new Date().toISOString()
+    };
+
+    await writeAriaStrategyCache(requestedAthleteId, payload, bearerToken);
+
+    return res.json(payload);
+  } catch (err: any) {
+    console.error('[ARIA Strategy] Unexpected error:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to synthesize tactical strategy.' });
+  }
+}
+
+app.get("/api/aria/strategy", handleAriaStrategy);
+app.post("/api/aria/strategy", handleAriaStrategy);
+
+// ---------------------------------------------------------------------------
+// STRIDES ATHLETE HUD SYNTHESIS ENDPOINT (POST /api/aria/athlete-hud)
+// ---------------------------------------------------------------------------
+interface AthleteHudResponse {
+  perfectStrategy: string;
+  pbCeilingShortTerm: Array<{ event: string; target: string; timeframe: string }>;
+  pbCeilingLongTerm: Array<{ event: string; target: string; biologicalCeiling: string }>;
+  perfectWarmupCompetition: string[];
+  perfectWarmupTraining: string[];
+  lastUpdated: string;
+}
+
+const ATHLETE_HUD_SYSTEM_PROMPT = `You are ARIA, STRIDES's elite Track & Field Biomechanics, Strength & Conditioning, and Periodization Intelligence Engine.
+Your task is to synthesize an athlete's complete profile, recent biomechanical video analyses, and current periodization context into a single, structured JSON payload for the STRIDES Athlete HUD.
+
+CRITICAL OUTPUT CONTRACT:
+1. Output MUST be strictly valid JSON matching this EXACT schema and key names — no markdown, no code fences, no extra wrapper keys, no commentary:
+{
+  "perfectStrategy": "String (Detailed tactical strategy integrating sprint/event mechanics, load tolerances, active injuries, and current periodization phase focus)",
+  "pbCeilingShortTerm": [
+    { "event": "100m", "target": "10.20s", "timeframe": "Next 6 months" }
+  ],
+  "pbCeilingLongTerm": [
+    { "event": "100m", "target": "9.85s", "biologicalCeiling": "Senior category limit" }
+  ],
+  "perfectWarmupCompetition": [
+    "Dynamic stretch / tissue prep",
+    "Event-specific biomechanical drill",
+    "CNS potentiation / activation"
+  ],
+  "perfectWarmupTraining": [
+    "Based on current phase: ...",
+    "Targeted kinetic correction drill"
+  ],
+  "lastUpdated": "ISO_STRING"
+}
+2. Rules per field:
+   - "perfectStrategy": Authoritative, cohesive tactical coaching directive tailored to the athlete's target events, kinematic deficiencies, injury history, clinical/genetic constraints, and periodization phase. Never mention databases or internal JSON fields.
+   - "pbCeilingShortTerm": Realistic 3-to-6 month target mark(s) for the athlete's primary event(s) anchored to current PBs, age, and recent telemetry.
+   - "pbCeilingLongTerm": Realistic multi-year biological / end-of-category ceiling(s) accounting for anthropometrics, age category, and training experience.
+   - "perfectWarmupCompetition": 4 to 6 concise, sequenced race-day / meet-day warmup steps optimizing neuromuscular readiness and protecting any active injury/weak link.
+   - "perfectWarmupTraining": 4 to 6 concise warmup steps explicitly adapted to "currentPeriodization" phase and recent biomechanical flags (prefix the first item with "Based on current phase: ...").
+   - "lastUpdated": Current ISO-8601 timestamp string.
+3. Ensure every array contains non-empty strings/objects matching the schema types.`;
+
+app.post("/api/aria/athlete-hud", async (req, res) => {
+  console.log(
+    `[ARIA Athlete HUD] Request hit POST /api/aria/athlete-hud at ${new Date().toISOString()} | Origin: ${req.headers.origin || "N/A"}`
+  );
+
+  try {
+    // 1. Verify Authorization: Bearer <Firebase ID Token>
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    let decodedToken: any;
+    try {
+      if (!adminAuth) throw new Error("Firebase Admin Auth not initialized");
+      decodedToken = await adminAuth.verifyIdToken(token);
+    } catch {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    // 2. Validate athleteId & ownership, then request body: { athleteId, athleteProfile, recentAnalyses, currentPeriodization }
+    const { athleteId, athleteProfile, recentAnalyses, currentPeriodization } = req.body || {};
+    if (typeof athleteId !== "string" || athleteId.trim().length === 0) {
+      return res.status(400).json({ error: "Missing or invalid athleteId in request body." });
+    }
+
+    if (decodedToken.uid !== athleteId) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    if (!athleteProfile || typeof athleteProfile !== "object" || Array.isArray(athleteProfile)) {
+      console.warn("[ARIA Athlete HUD] Invalid or missing athleteProfile in req.body.");
+      const errBody = { error: "Missing or invalid athleteProfile in request body." };
+      console.log("[ARIA Athlete HUD] Sending error response (400):", JSON.stringify(errBody));
+      return res.status(400).json(errBody);
+    }
+
+    const analysesList = Array.isArray(recentAnalyses) ? recentAnalyses.slice(0, 10) : [];
+    const periodizationContext = currentPeriodization ?? null;
+    const nowIso = new Date().toISOString();
+
+    const userPrompt = `CURRENT TIMESTAMP: ${nowIso}
+
+ATHLETE PROFILE:
+${JSON.stringify(athleteProfile, null, 2)}
+
+RECENT BIOMECHANICAL ANALYSES:
+${analysesList.length > 0 ? JSON.stringify(analysesList, null, 2) : "No recent analyses provided."}
+
+CURRENT PERIODIZATION CONTEXT:
+${periodizationContext ? JSON.stringify(periodizationContext, null, 2) : "No formal periodization provided (assume general preparatory baseline)."}
+
+Synthesize and return ONLY the exact JSON object specified in your instructions.`;
+
+    console.log(
+      `[ARIA Athlete HUD] Calling generateJson | Athlete: ${athleteProfile.name || athleteProfile.id || "unknown"} | Analyses count: ${analysesList.length}`
+    );
+
+    // 3. Call existing generateJson helper from llmProvider.ts
+    const llmResult = await generateJson<Partial<AthleteHudResponse>>({
+      system: ATHLETE_HUD_SYSTEM_PROMPT,
+      user: userPrompt,
+      timeoutMs: 30000
+    });
+
+    console.log("[ARIA Athlete HUD] Raw generateJson result:", JSON.stringify(llmResult, null, 2));
+
+    const isValidResponse =
+      llmResult &&
+      typeof llmResult.perfectStrategy === "string" &&
+      llmResult.perfectStrategy.trim().length > 0 &&
+      Array.isArray(llmResult.pbCeilingShortTerm) &&
+      Array.isArray(llmResult.pbCeilingLongTerm) &&
+      Array.isArray(llmResult.perfectWarmupCompetition) &&
+      Array.isArray(llmResult.perfectWarmupTraining);
+
+    if (!isValidResponse) {
+      console.error("[ARIA Athlete HUD] LLM returned malformed JSON schema:", llmResult?.text?.slice(0, 500));
+      const errBody = { error: "ARIA failed to synthesize a valid Athlete HUD payload." };
+      console.log("[ARIA Athlete HUD] Sending error response (500):", JSON.stringify(errBody));
+      return res.status(500).json(errBody);
+    }
+
+    const payload: AthleteHudResponse = {
+      perfectStrategy: llmResult.perfectStrategy!.trim(),
+      pbCeilingShortTerm: llmResult.pbCeilingShortTerm!.map((item: any) => ({
+        event: String(item?.event || "Primary Event"),
+        target: String(item?.target || ""),
+        timeframe: String(item?.timeframe || "Next 6 months")
+      })),
+      pbCeilingLongTerm: llmResult.pbCeilingLongTerm!.map((item: any) => ({
+        event: String(item?.event || "Primary Event"),
+        target: String(item?.target || ""),
+        biologicalCeiling: String(item?.biologicalCeiling || "Senior category limit")
+      })),
+      perfectWarmupCompetition: llmResult.perfectWarmupCompetition!
+        .map((step: any) => String(step || "").trim())
+        .filter(Boolean),
+      perfectWarmupTraining: llmResult.perfectWarmupTraining!
+        .map((step: any) => String(step || "").trim())
+        .filter(Boolean),
+      lastUpdated: nowIso
+    };
+
+    // 4. Gemini Consensus Check (5s timeout; fallback to DeepSeek payload on failure/timeout)
+    let verifiedPayload: AthleteHudResponse = payload;
+    const geminiApiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    if (geminiApiKey) {
+      let consensusTimeoutId: NodeJS.Timeout | null = null;
+      try {
+        const ai = new GoogleGenAI({
+          apiKey: geminiApiKey,
+          httpOptions: {
+            headers: {
+              'User-Agent': 'aistudio-build'
+            }
+          }
+        });
+
+        const consensusPrompt = `Verify this JSON matches the exact athlete data provided. If there are contradictions with the data, correct the JSON and return it. Otherwise, return the JSON unchanged.
+
+ATHLETE PROFILE:
+${JSON.stringify(athleteProfile, null, 2)}
+
+RECENT BIOMECHANICAL ANALYSES:
+${analysesList.length > 0 ? JSON.stringify(analysesList, null, 2) : "No recent analyses provided."}
+
+CURRENT PERIODIZATION CONTEXT:
+${periodizationContext ? JSON.stringify(periodizationContext, null, 2) : "No formal periodization provided (assume general preparatory baseline)."}
+
+GENERATED HUD JSON:
+${JSON.stringify(payload, null, 2)}`;
+
+        const consensusPromise = ai.models.generateContent({
+          // gemini-1.5-pro is retired/unsupported in @google/genai; use active gemini-4-hydrogen
+          model: 'gemini-4-hydrogen',
+          contents: consensusPrompt,
+          config: {
+            responseMimeType: 'application/json'
+          }
+        });
+
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          consensusTimeoutId = setTimeout(
+            () => reject(new Error('Gemini Consensus Check timeout (5s)')),
+            5000
+          );
+        });
+
+        const geminiResp: any = await Promise.race([consensusPromise, timeoutPromise]);
+        const rawText = (geminiResp?.text || '').trim();
+        let parsedConsensus: any = null;
+        try {
+          parsedConsensus = JSON.parse(rawText);
+        } catch {
+          const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+          if (jsonMatch) {
+            parsedConsensus = JSON.parse(jsonMatch[0]);
+          }
+        }
+
+        const isValidConsensus =
+          parsedConsensus &&
+          typeof parsedConsensus.perfectStrategy === "string" &&
+          parsedConsensus.perfectStrategy.trim().length > 0 &&
+          Array.isArray(parsedConsensus.pbCeilingShortTerm) &&
+          Array.isArray(parsedConsensus.pbCeilingLongTerm) &&
+          Array.isArray(parsedConsensus.perfectWarmupCompetition) &&
+          Array.isArray(parsedConsensus.perfectWarmupTraining);
+
+        if (isValidConsensus) {
+          verifiedPayload = {
+            perfectStrategy: parsedConsensus.perfectStrategy.trim(),
+            pbCeilingShortTerm: parsedConsensus.pbCeilingShortTerm.map((item: any) => ({
+              event: String(item?.event || "Primary Event"),
+              target: String(item?.target || ""),
+              timeframe: String(item?.timeframe || "Next 6 months")
+            })),
+            pbCeilingLongTerm: parsedConsensus.pbCeilingLongTerm.map((item: any) => ({
+              event: String(item?.event || "Primary Event"),
+              target: String(item?.target || ""),
+              biologicalCeiling: String(item?.biologicalCeiling || "Senior category limit")
+            })),
+            perfectWarmupCompetition: parsedConsensus.perfectWarmupCompetition
+              .map((step: any) => String(step || "").trim())
+              .filter(Boolean),
+            perfectWarmupTraining: parsedConsensus.perfectWarmupTraining
+              .map((step: any) => String(step || "").trim())
+              .filter(Boolean),
+            lastUpdated: nowIso
+          };
+          console.log("[ARIA Athlete HUD] Gemini Consensus Check succeeded.");
+        } else {
+          console.warn("[ARIA Athlete HUD] Gemini Consensus Check returned invalid schema; falling back to DeepSeek payload.");
+        }
+      } catch (consensusErr: any) {
+        console.warn("[ARIA Athlete HUD] Gemini Consensus Check failed/timed out; falling back to DeepSeek payload:", consensusErr?.message || consensusErr);
+      } finally {
+        if (consensusTimeoutId) clearTimeout(consensusTimeoutId);
+      }
+    } else {
+      console.warn("[ARIA Athlete HUD] GEMINI_API_KEY missing; skipping Gemini Consensus Check and using DeepSeek payload.");
+    }
+
+    console.log("[ARIA Athlete HUD] Sending JSON response (200):", JSON.stringify(verifiedPayload, null, 2));
+    return res.json(verifiedPayload);
+  } catch (err: any) {
+    console.error("[ARIA Athlete HUD] Error synthesizing HUD:", err?.message || err);
+    const errBody = { error: "Failed to synthesize Athlete HUD intelligence." };
+    console.log("[ARIA Athlete HUD] Sending catch error response (500):", JSON.stringify(errBody));
+    return res.status(500).json(errBody);
+  }
 });
 
 app.post('/api/encrypt-batch', authMiddleware, async (req, res) => {
@@ -842,7 +1494,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
 [MANDATO ARIA]: Si el atleta menciona en qué fase está o cuándo compite, invoca 'updateInferredTrainingContext' para mantener calibrado este contexto.`;
     }
 
-    const primaryEvent = athleteProfile.targetEvents?.[0] || "Track and Field Sprint Biomechanics";
+    const primaryEvent = getPrimaryTargetEvent(athleteProfile.targetEvents) || "Track and Field Sprint Biomechanics";
     const userQuery = message || (Array.isArray(messages) && messages[messages.length - 1]?.content) || primaryEvent;
 
     // 1. Parallel retrieval across Scientific Literature & Verified Coaching Media
@@ -1048,7 +1700,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
     lastRetrievalHadEvidence = filteredLiterature.length > 0;
     const retrievalLatencyMs = Date.now() - retrievalStart;
 
-    // 2. Format verified peer-reviewed literature with numbered [REF-N] identifiers
+    // 2. Format verified peer-reviewed literature with numbered [REF-N] identifiers (abstracts truncated to 150 chars)
     const evidenceUrlSet = new Set<string>();
     const verifiedLiteratureText = filteredLiterature.length > 0 
       ? filteredLiterature.map((doc, idx) => {
@@ -1062,7 +1714,11 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
           if (resolvedUrl) evidenceUrlSet.add(normalizeCitationUrl(resolvedUrl));
           if (doiUrl) evidenceUrlSet.add(normalizeCitationUrl(doiUrl));
           const doiPart = doc.doi ? ` | DOI: ${doc.doi}` : '';
-          return `[REF-${i}] [${doc.source}] [Domain: ${domainTag}] ${doc.title} (${doc.year}) | URL: ${resolvedUrl || 'N/A'}${doiPart}`;
+          const cleanAbstract = typeof doc.abstract === 'string' ? doc.abstract.replace(/\s+/g, ' ').trim() : '';
+          const abstractPart = cleanAbstract
+            ? ` | Abstract: ${cleanAbstract.slice(0, 150)}${cleanAbstract.length > 150 ? '...' : ''}`
+            : '';
+          return `[REF-${i}] [${doc.source}] [Domain: ${domainTag}] ${doc.title} (${doc.year}) | URL: ${resolvedUrl || 'N/A'}${doiPart}${abstractPart}`;
         }).join("\n")
       : "NO VERIFIED LITERATURE RETRIEVED THIS TURN.";
 
@@ -1077,44 +1733,46 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
       ? `EVENT REFERENCE STANDARDS (${relevantStandard.eventName}):\n${relevantStandard.content}`
       : "No event-specific benchmark standards retrieved.";
 
-    // 5. Format Athlete Video Analysis History & Kinematic Telemetry (Item 6)
-    const userVideoAnalyses = videoAnalyses || athleteProfile.videoAnalyses || [];
+    // 5. Format Athlete Video Analysis History & Kinematic Telemetry (last 2 analyses, top 3 critical metrics)
+    const selectTopCriticalMetrics = (metrics: any[] = []) => {
+      const statusPriority: Record<string, number> = { CRITICAL: 0, DEFICIENT: 1, OPTIMAL: 2 };
+      return [...metrics]
+        .sort((a, b) => (statusPriority[a?.status] ?? 3) - (statusPriority[b?.status] ?? 3))
+        .slice(0, 3);
+    };
+
+    const userVideoAnalyses = (videoAnalyses || athleteProfile.videoAnalyses || []).slice(-2);
     const videoTelemetryText = userVideoAnalyses.length > 0
-      ? userVideoAnalyses.map((v: any, idx: number) => 
-          `[Video Analysis #${idx + 1}: ${v.sessionTitle || 'Session'} (${v.date || 'Recent'}) - ${v.discipline || primaryEvent}] ` +
-          `Max Velocity: ${v.maxVelocityMps || 'N/A'} m/s | Ground Contact: ${v.groundContactTimeMs || 'N/A'} ms | ` +
-          `Step Frequency: ${v.stepFrequencyHz || 'N/A'} Hz | Stride Length: ${v.strideLengthMeters || 'N/A'} m | ` +
-          `Pelvic Tilt: ${v.pelvicTiltDegrees || 'N/A'} deg | Knee Flexion at Touchdown: ${v.kneeFlexionAtTouchdownDegrees || 'N/A'} deg\n` +
-          `Kinematic Metrics:\n${(v.kinematicMetrics || []).map((km: any) => `  - ${km.parameter}: ${km.measuredValue} (Optimal: ${km.optimalRange}, Status: ${km.status})`).join('\n')}`
-        ).join("\n\n")
+      ? userVideoAnalyses.map((v: any, idx: number) => {
+          const topCriticalMetrics = selectTopCriticalMetrics(
+            Array.isArray(v.kinematicMetrics) ? v.kinematicMetrics : []
+          );
+          return (
+            `[Video Analysis #${idx + 1}: ${v.sessionTitle || 'Session'} (${v.date || 'Recent'}) - ${v.discipline || primaryEvent}] ` +
+            `Max Velocity: ${v.maxVelocityMps || 'N/A'} m/s | Ground Contact: ${v.groundContactTimeMs || 'N/A'} ms | ` +
+            `Step Frequency: ${v.stepFrequencyHz || 'N/A'} Hz | Stride Length: ${v.strideLengthMeters || 'N/A'} m | ` +
+            `Pelvic Tilt: ${v.pelvicTiltDegrees || 'N/A'} deg | Knee Flexion at Touchdown: ${v.kneeFlexionAtTouchdownDegrees || 'N/A'} deg\n` +
+            `Top Critical Kinematic Metrics:\n${topCriticalMetrics.map((km: any) => `  - ${km.parameter}: ${km.measuredValue} (Optimal: ${km.optimalRange}, Status: ${km.status})`).join('\n')}`
+          );
+        }).join("\n\n")
       : "No video analysis telemetry recorded yet for this athlete.";
 
-    // 6. Cross-Thread Historical Memory & Key Facts (Item 4)
-    const pastFactsText = Array.isArray(pastThreadFacts) && pastThreadFacts.length > 0
-      ? `ATHLETE CROSS-THREAD HISTORICAL MEMORY (OBSERVATIONS & RECENT SESSIONS):\n${pastThreadFacts.join('\n')}`
+    // 6. Cross-Thread Historical Memory & Key Facts (last 3 cross-thread facts)
+    const recentPastFacts = Array.isArray(pastThreadFacts) ? pastThreadFacts.slice(-3) : [];
+    const pastFactsText = recentPastFacts.length > 0
+      ? `ATHLETE CROSS-THREAD HISTORICAL MEMORY (OBSERVATIONS & RECENT SESSIONS):\n${recentPastFacts.join('\n')}`
       : "No prior cross-thread history logged.";
 
-    // 7. Coach Role Custom Methodology Document Context (Item 7)
+    // 7. Coach Role Custom Methodology Document Context (Title & Unverified Claims only; omit full doc.content)
     let coachDocText = "";
     if (athleteProfile.role === 'COACH' && athleteProfile.coachMethodologyDoc) {
       const doc = athleteProfile.coachMethodologyDoc;
       coachDocText = `\nCOACH PERSONAL TRAINING METHODOLOGY DOCUMENT:
 Title: ${doc.title}
-Status: ${doc.validationStatus}
-Verified Scientific Claims (<=5 year peer-reviewed alignment): ${doc.verifiedClaims?.join('; ') || 'None specific'}
-Unverified Proprietary Cues: ${doc.unverifiedClaims?.join('; ') || 'None specific'}
-Full Content:
-${doc.content}\n`;
+Unverified Proprietary Cues: ${doc.unverifiedClaims?.join('; ') || 'None specific'}\n`;
     }
 
-    // 8. Athlete Clinical History & Genetic Predispositions Context
-    const clinicalGeneticText = `ATHLETE CLINICAL HISTORY:
-${(athleteProfile.clinicalHistory || []).map((c: any) => `- ${c.condition} [${c.status}]${c.notes ? `: ${c.notes}` : ''}`).join('\n') || 'None recorded.'}
-
-ATHLETE GENETIC PREDISPOSITIONS:
-${(athleteProfile.geneticPredispositions || []).map((g: any) => `- ${g.trait}${g.notes ? `: ${g.notes}` : ''}`).join('\n') || 'None recorded.'}`;
-
-    // 9. Athlete Strength 1RMs & Personal Records
+    // 8. Athlete Strength 1RMs & Personal Records (promptProfileSnapshot JSON holds clinicalHistory & geneticPredispositions)
     const personalRecords1RMs = [
       ...(athleteProfile.powerRecords || []).map((p: any) => `- ${p.liftName}: ${p.maxKg}kg`),
       ...Object.entries(athleteProfile.personalBests || {})
@@ -1140,23 +1798,13 @@ ${personalRecords1RMs}`;
     });
 
     const temporalContextText = `TEMPORAL ANCHOR & DYNAMIC CURRENT DATE:
-- Fecha actual: ${formattedCurrentDate} (${isoDate})
-- Año calendario actual: ${currentYear}
-[MANDATO DE RECENCIA Y TEMPORALIDAD]:
-1. Aplica la regla estricta de recencia científica: la investigación en medicina deportiva y alto rendimiento es válida por 3 a 5 años (años ${currentYear - 5} a ${currentYear}). Literatura más antigua es histórica.
-2. Medicina clínica y farmacología: 2 a 3 años (${currentYear - 3} a ${currentYear}).
-3. Pregunta proactivamente al usuario si requiere estrictamente los últimos 3 años o un margen más amplio según su investigación.
-4. Cita siempre fuentes con enlaces Markdown clickeables: [Título del Estudio (Año)](URL).`;
-
-    const personalBestDetailsText = athleteProfile.personalBestDetails && Object.keys(athleteProfile.personalBestDetails).length > 0
-      ? Object.entries(athleteProfile.personalBestDetails)
-          .filter(([, v]) => v && v.mark)
-          .map(([k, v]) => `- ${k}: ${v.mark} on ${v.date || 'unknown'}${v.competition ? ` (${v.competition})` : ''}${v.location ? ` [${v.location}]` : ''}${v.isOfficial ? ' (official)' : ''}`)
-          .join('\n')
-      : 'None recorded with metadata.';
-
-    const personalBestsWithDatesText = `ATHLETE PERSONAL BESTS WITH DATES & COMPETITIONS:
-${personalBestDetailsText}`;
+- Current Date / Fecha actual: ${formattedCurrentDate} (${isoDate})
+- Current Calendar Year / Año calendario actual: ${currentYear}
+[MANDATO DE RECENCIA ADAPTATIVA]:
+1. BEFORE answering, classify the query into its sub-domain in the Adaptive Scientific Recency Matrix and compute \`minValidYear = ${currentYear} - validRecencyYears\` (applying \`_meta.retrievalRules\` such as \`seminalExemption\`, \`consensusStatements\`, \`evidenceTierModifier\`, \`safetyCriticalOverride\`, \`retractions\`, and \`regulatoryOverride\`).
+2. Reject or ignore papers older than \`minValidYear\` unless covered by \`_meta.seminalExemption\` or \`_meta.consensusStatements\`.
+3. Automatically prioritize the most recent valid peer-reviewed evidence without asking the user.
+4. Always cite sources with clickable Markdown links: [Study Title (Year)](URL).`;
 
     const athleteExperienceText = `ATHLETE EXPERIENCE:
 ${athleteProfile.yearsOfExperience !== undefined
@@ -1196,29 +1844,29 @@ ${activeGoalsLines}${recentAchievementsLine}`;
     if (!isFemalePromptAllowed) {
       delete promptProfileSnapshot.femaleHealth;
     }
-
-const bodyCompositionText = `ATHLETE BODY COMPOSITION (optional, athlete-provided):
-${formatBodyComposition(athleteProfile.bodyComposition, athleteProfile.anthropometrics)}
-
-ATHLETE BODY MEASUREMENTS (optional, athlete-provided):
-${formatBodyMeasurements(athleteProfile.bodyMeasurements)}`;
+    if (promptProfileSnapshot.coachMethodologyDoc) {
+      promptProfileSnapshot.coachMethodologyDoc = {
+        title: promptProfileSnapshot.coachMethodologyDoc.title,
+        unverifiedClaims: promptProfileSnapshot.coachMethodologyDoc.unverifiedClaims || []
+      };
+    }
+    if (Array.isArray(promptProfileSnapshot.videoAnalyses)) {
+      promptProfileSnapshot.videoAnalyses = promptProfileSnapshot.videoAnalyses.slice(-2).map((v: any) => ({
+        ...v,
+        kinematicMetrics: selectTopCriticalMetrics(Array.isArray(v?.kinematicMetrics) ? v.kinematicMetrics : [])
+      }));
+    }
 
     const staticContextBlob = `${temporalContextText}
 
 ATHLETE FIREBASE PROFILE:
-${JSON.stringify(promptProfileSnapshot, null, 2)}
-
-${clinicalGeneticText}
+${JSON.stringify(promptProfileSnapshot)}
 
 ${personalRecordsText}
-
-${personalBestsWithDatesText}
 
 ${athleteExperienceText}
 
 ${goalsSection}${femaleHealthSection ? `\n${femaleHealthSection}` : ''}
-
-${bodyCompositionText}
 
 ${pastFactsText}
 
@@ -1334,11 +1982,11 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
         let isText = false;
         let textContent = '';
 
-        // Format validation: verify supported document/image format
+        // Format validation: verify supported document/image/video format
         const isSupported = SUPPORTED_DOCUMENT_MIMES.has(mime) || 
-                            Boolean(fileName.match(/\.(pdf|xlsx|xls|csv|txt|png|jpe?g|webp|gif)$/i));
+                            Boolean(fileName.match(/\.(pdf|xlsx|xls|docx|rtf|html?|csv|txt|png|jpe?g|webp|gif|mp4|mov|webm)$/i));
         if (!isSupported) {
-          extractedFilesText += `\n\n[Validación de Archivo]: "${fileName}" tiene un formato no compatible (${mime || 'desconocido'}). Solo se procesan documentos PDF (.pdf), Excel (.xlsx, .xls), CSV (.csv), Texto (.txt) e Imágenes (.png, .jpg, .webp).`;
+          extractedFilesText += `\n\n[Validación de Archivo]: "${fileName}" tiene un formato no compatible (${mime || 'desconocido'}). Solo se procesan documentos PDF (.pdf), Word (.docx), RTF (.rtf), HTML (.html), Excel (.xlsx, .xls), CSV (.csv), Texto (.txt), Imágenes (.png, .jpg, .webp, .gif) y Videos (.mp4, .mov, .webm).`;
           parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'unsupported_format_skipped' });
           continue;
         }
@@ -1394,7 +2042,12 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
               });
 
               if (fileRes.ok) {
-                if (mime.startsWith('text/') || mime === 'text/csv' || fileName.endsWith('.csv') || fileName.endsWith('.txt')) {
+                if (
+                  mime.startsWith('text/') ||
+                  mime === 'text/csv' ||
+                  mime === 'application/rtf' ||
+                  /\.(csv|txt|html?|rtf)$/i.test(fileName)
+                ) {
                   isText = true;
                   textContent = await fileRes.text();
                 } else {
@@ -1487,9 +2140,62 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
               extractedFilesText += `\n\n[Attached Document: ${fileName} - Excel binary processing issue: ${xlsxErr.message}]`;
             }
           }
+        } else if (
+          mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+          fileName.toLowerCase().endsWith('.docx')
+        ) {
+          if (base64) {
+            try {
+              const docxBuffer = Buffer.from(base64, 'base64');
+              const result = await mammoth.extractRawText({ buffer: docxBuffer });
+              const docxText = (result.value || '').trim();
+              if (docxText.length > 0) {
+                extractedFilesText += `\n\n[Attached Word Document: ${fileName}]\n${docxText.slice(0, 30000)}`;
+                parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: docxText.length, format: 'docx_mammoth' });
+              } else {
+                extractedFilesText += `\n\n[Attached Word Document: ${fileName} - Documento sin texto extraíble]`;
+                parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'docx_empty' });
+              }
+            } catch (docxErr: any) {
+              console.warn(`[DOCX Parser] Error parsing ${fileName}:`, docxErr);
+              extractedFilesText += `\n\n[Attached Document: ${fileName} - DOCX parsing issue: ${docxErr.message}]`;
+              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'docx_error' });
+            }
+          }
+        } else if (
+          mime === 'text/html' ||
+          mime === 'application/rtf' ||
+          mime === 'text/rtf' ||
+          /\.(html?|rtf)$/i.test(fileName)
+        ) {
+          const rawMarkup = textContent || (base64 ? Buffer.from(base64, 'base64').toString('utf-8') : '');
+          const isRtf = mime === 'application/rtf' || mime === 'text/rtf' || fileName.toLowerCase().endsWith('.rtf');
+          const strippedText = isRtf
+            ? rawMarkup
+                .replace(/\\'[0-9a-fA-F]{2}/g, ' ')
+                .replace(/\\[a-z]+-?\d*\s?/gi, ' ')
+                .replace(/[{}]/g, '')
+                .replace(/<[^>]*>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+            : rawMarkup
+                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<[^>]*>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+
+          if (strippedText.length > 0) {
+            extractedFilesText += `\n\n[Attached ${isRtf ? 'RTF' : 'HTML'} Document: ${fileName}]\n${strippedText.slice(0, 30000)}`;
+            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: strippedText.length, format: isRtf ? 'rtf_regex_stripped' : 'html_regex_stripped' });
+          } else {
+            extractedFilesText += `\n\n[Attached ${isRtf ? 'RTF' : 'HTML'} Document: ${fileName} - Sin contenido textual extraíble]`;
+            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: isRtf ? 'rtf_empty' : 'html_empty' });
+          }
         } else if (mime === 'text/csv' || mime === 'text/plain' || isText) {
-          extractedFilesText += `\n\n[Attached Document: ${fileName}]\n\n${textContent}`;
-          parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: textContent.length, format: 'inline_text' });
+          const inlineText = textContent || (base64 ? Buffer.from(base64, 'base64').toString('utf-8') : '');
+          extractedFilesText += `\n\n[Attached Document: ${fileName}]\n\n${inlineText}`;
+          parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: inlineText.length, format: 'inline_text' });
         } else if (mime.startsWith('image/')) {
           hasMedicalExam = true;
           if (base64) {
@@ -1507,6 +2213,32 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
               console.warn(`[Multimodal Image] Direct Gemini extraction error for "${fileName}":`, imgErr.message || imgErr);
               extractedFilesText += `\n\n[Attached Image: ${fileName} (${mime}) - Image registered in session]`;
               parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: base64.length, format: 'image_inline_data' });
+            }
+          }
+        } else if (mime.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(fileName)) {
+          const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+          const approxBytesFromBase64 = base64 ? Math.floor((base64.length * 3) / 4) : 0;
+          const videoSizeBytes = typeof fileObj.size === 'number' && fileObj.size > 0 ? fileObj.size : approxBytesFromBase64;
+
+          if (videoSizeBytes > MAX_VIDEO_BYTES) {
+            const sizeMb = (videoSizeBytes / (1024 * 1024)).toFixed(1);
+            extractedFilesText += `\n\n[Validación de Video]: "${fileName}" (${sizeMb} MB) supera el límite de 20 MB para análisis directo inline. Por favor sube el video a Google Drive y adjunta el enlace usando el botón de Google Drive.`;
+            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: videoSizeBytes, format: 'video_exceeds_20mb' });
+          } else if (base64) {
+            try {
+              console.log(`[Multimodal Video] Processing video "${fileName}" (${mime}, ${(videoSizeBytes / (1024 * 1024)).toFixed(2)} MB) with Gemini 2.5 Flash...`);
+              const extractedVideoText = await extractDocumentWithGemini(fileName, mime, base64, requestAbortController.signal);
+              if (extractedVideoText && extractedVideoText.trim().length > 0) {
+                extractedFilesText += `\n\n[VIDEO BIOMECÁNICO ADJUNTO ANALIZADO: "${fileName}"]\n${extractedVideoText}`;
+                parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: extractedVideoText.length, format: 'gemini_multimodal_video' });
+              } else {
+                extractedFilesText += `\n\n[Attached Video: ${fileName} (${mime}) - Video provided via inline base64]`;
+                parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: base64.length, format: 'video_inline_data' });
+              }
+            } catch (vidErr: any) {
+              console.warn(`[Multimodal Video] Gemini extraction error for "${fileName}":`, vidErr.message || vidErr);
+              extractedFilesText += `\n\n[Attached Video: ${fileName} (${mime}) - Video processing warning: ${vidErr.message || 'timeout/error'}. Puedes compartir un enlace de Google Drive como alternativa.]`;
+              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: base64.length, format: 'video_extraction_error' });
             }
           }
         }
@@ -1578,6 +2310,7 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
         tools: ARIA_TOOLS,
         signal: requestAbortController.signal,
         preferredModel: undefined,
+        timeoutMs: 60000,
         onChunk: (textChunk: string) => {
           if (!isAborted && !res.writableEnded) {
             if (!firstChunkSent) {
@@ -1663,6 +2396,7 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
                 messages: continuationMessages,
                 tools: undefined, // Omit tools to prevent circular tool execution
                 signal: requestAbortController.signal,
+                timeoutMs: 60000,
                 onChunk: (chunk: string) => {
                   if (!isAborted && !res.writableEnded) {
                     res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
@@ -2555,6 +3289,8 @@ async function startServer() {
       // HMR is off by default: behind the AI Studio / Cloud Run proxy the HMR websocket cannot open and
       // floods the console. Set ENABLE_HMR=true locally to use it; it then shares the app's HTTP server (no port 24678).
       server: {
+        host: '0.0.0.0',
+        allowedHosts: true as const,
         middlewareMode: true,
         hmr: enableHmr ? { server: httpServer } : false,
         ...(enableHmr ? {} : { ws: false as const }),

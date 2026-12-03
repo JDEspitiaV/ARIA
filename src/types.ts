@@ -83,16 +83,26 @@ export const THROW_IMPLEMENT_STANDARDS: Record<string, { male: string; female: s
   'Javelin': { male: '800g', female: '600g' }
 };
 
+export type MarkType = 'official' | 'training' | 'test';
+export type TimingType = 'electronic' | 'manual';
+
+export interface TargetEvent {
+  event: TrackDiscipline | string;
+  priority: number; // 1 = Primary, 2 = Secondary, 3 = Tertiary
+}
+
 export interface PersonalBests {
   [eventOrKey: string]: string | undefined;
 }
 
 export interface PersonalBestDetail {
-  mark: string; // "10.45s", "7.92m"
+  mark: string; // "10.45s", "1:52.40", "7.92m"
   date: string; // ISO YYYY-MM-DD, or "unknown"
   competition?: string; // "Campeonato Nacional U20 2024"
   location?: string; // "Bogotá, COL"
-  isOfficial?: boolean; // federated vs test
+  isOfficial?: boolean; // federated vs test (legacy compatibility)
+  markType?: MarkType; // 'official' | 'training' | 'test'
+  timingType?: TimingType; // 'electronic' | 'manual'
   source?: 'manual' | 'aria_extraction';
 }
 
@@ -101,7 +111,7 @@ export interface Anthropometrics {
   weightKg: number;
   inseamCm?: number | null;
   age: number;
-  sex?: 'MALE' | 'FEMALE' | string;
+  sex?: 'MALE' | 'FEMALE' | string; // Immutable once set
 }
 
 export interface BodyMeasurements {
@@ -119,10 +129,12 @@ export interface BodyMeasurements {
   thighCm?: { left?: number; right?: number };
   calfCm?: { left?: number; right?: number };
   ankleCm?: { left?: number; right?: number };
+  ankleWidthCm?: { left?: number; right?: number };
   handLengthCm?: { left?: number; right?: number };
   footLengthCm?: { left?: number; right?: number };
   femurLengthCm?: { left?: number; right?: number };
   tibiaLengthCm?: { left?: number; right?: number };
+  humerusLengthCm?: { left?: number; right?: number };
   updatedAt?: string;
 }
 
@@ -130,6 +142,11 @@ export interface BodyComposition {
   bodyFatPercent?: number;        // manual input, no formula
   boneMassKg?: number;            // manual input (DEXA / BIA)
   muscleMassKg?: number;          // manual input (BIA)
+  muscleMassPercent?: number;     // read-only auto-calculated: (muscleMassKg / weightKg) * 100
+  waterKg?: number;               // total body water (kg)
+  waterPercent?: number;          // total body water (%)
+  measurementMethod?: 'dexa' | 'bia';
+  timingType?: TimingType;
   bmrKcal?: number;               // editable override of computed value
   tdeeKcal?: number;              // editable override of computed value
   activityFactor?: number;        // default 1.55 if absent
@@ -143,6 +160,8 @@ export interface PowerRecord {
   liftName: string;
   maxKg: number;
   date?: string;
+  markType?: MarkType;
+  timingType?: TimingType;
 }
 
 export interface DetailedInjuryReport {
@@ -395,10 +414,14 @@ export interface AthleteProfile {
   clubId?: string | null; // null = sin afiliación, usa inferredTrainingContext
   inferredTrainingContext?: InferredTrainingContext | null;
   anthropometrics: Anthropometrics;
-  targetEvents: (TrackDiscipline | string)[];
+  birthDate?: string; // ISO YYYY-MM-DD (used to dynamically compute anthropometrics.age)
+  birthDateLocked?: boolean;
+  targetEvents: TargetEvent[];
   personalBests: PersonalBests;
   personalBestDetails?: Record<string, PersonalBestDetail>;
   yearsOfExperience?: number; // optional, integer (e.g. 6 = 6 years)
+  manualExperienceEdits?: number; // max 2 manual edits before auto-increment only
+  lastExperienceUpdate?: string; // ISO date of last experience increment/update
   goals?: Goal[];
   femaleHealth?: FemaleHealthProfile;
   bodyComposition?: BodyComposition;
@@ -414,6 +437,26 @@ export interface AthleteProfile {
   coachMethodologyDoc?: CoachMethodologyDoc;
   onboardingComplete: boolean;
   updatedAt: string;
+}
+
+export function getTargetEventNames(
+  targetEvents?: Array<TargetEvent | string>
+): string[] {
+  if (!Array.isArray(targetEvents)) return [];
+  return [...targetEvents]
+    .sort((a, b) => {
+      const pa = typeof a === 'object' && a !== null ? (a.priority ?? 99) : 99;
+      const pb = typeof b === 'object' && b !== null ? (b.priority ?? 99) : 99;
+      return pa - pb;
+    })
+    .map((item) => (typeof item === 'string' ? item.trim() : String(item?.event || '').trim()))
+    .filter((ev) => ev.length > 0);
+}
+
+export function getPrimaryTargetEvent(
+  targetEvents?: Array<TargetEvent | string>
+): string | undefined {
+  return getTargetEventNames(targetEvents)[0];
 }
 
 export type MesocyclePhase = 'GPP' | 'SPP' | 'Competitive' | 'Taper' | 'Transition';

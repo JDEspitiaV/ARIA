@@ -125,12 +125,28 @@
         "keyFactSummary": { "type": "string" }
       },
       "required": ["id", "userId", "title", "createdAt", "updatedAt"]
+    },
+    "AriaStrategy": {
+      "title": "AriaStrategy",
+      "description": "Cached ARIA tactical coaching strategy and probabilistic PB projections",
+      "type": "object",
+      "properties": {
+        "strategy": { "type": "string", "maxLength": 2000 },
+        "shortTermPB": { "type": "object" },
+        "longTermPB": { "type": "object" },
+        "cachedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["strategy", "shortTermPB", "longTermPB", "cachedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/Athlete" },
       "description": "User profile store"
+    },
+    "/users/{userId}/ariaStrategy/{strategyId}": {
+      "schema": { "$ref": "#/entities/AriaStrategy" },
+      "description": "Cached ARIA tactical strategy and probabilistic PBs for STRIDES HUD"
     },
     "/users/{userId}/chatThreads/{threadId}": {
       "schema": { "$ref": "#/entities/ChatThread" },

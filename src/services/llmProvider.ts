@@ -23,6 +23,7 @@ export interface StreamChatParams {
   signal?: AbortSignal;
   onChunk?: (textChunk: string) => void;
   preferredModel?: string;
+  timeoutMs?: number;
 }
 
 export interface StreamResult {
@@ -68,7 +69,8 @@ export async function streamChat({
   tools,
   signal,
   onChunk,
-  preferredModel
+  preferredModel,
+  timeoutMs
 }: StreamChatParams): Promise<StreamResult> {
   const client = getOpenAIClient();
   const primaryModel = preferredModel || process.env.LLM_MODEL || 'deepseek-chat';
@@ -128,20 +130,17 @@ export async function streamChat({
 
       const controller = new AbortController();
       let timedOut = false;
-      const firstChunkTimeoutMs = Number(process.env.LLM_FIRST_CHUNK_TIMEOUT_MS) || 15000;
+      const firstChunkTimeoutMs =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? timeoutMs
+          : Number(process.env.LLM_FIRST_CHUNK_TIMEOUT_MS) || 15000;
 
-      let timeoutId: NodeJS.Timeout | null = setTimeout(() => {
-        if (!yieldedAnyChunk) {
-          timedOut = true;
-          console.warn(`[LLMProvider] Hard timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'. Aborting...`);
-          try {
-            controller.abort(new Error(`Timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'`));
-          } catch {}
-        }
-      }, firstChunkTimeoutMs);
+      let activeStream: any = null;
+      let timeoutId: NodeJS.Timeout | null = null;
 
       const onClientAbort = () => {
         try {
+          activeStream?.controller?.abort();
           controller.abort(new Error('Client aborted request'));
         } catch {}
       };
@@ -150,7 +149,26 @@ export async function streamChat({
         signal.addEventListener('abort', onClientAbort, { once: true });
       }
 
-      try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          if (!yieldedAnyChunk) {
+            timedOut = true;
+            const timeoutErr = new Error(
+              `Timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'`
+            );
+            console.warn(
+              `[LLMProvider] Hard timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'. Aborting immediately for fallback...`
+            );
+            try {
+              activeStream?.controller?.abort();
+              controller.abort(timeoutErr);
+            } catch {}
+            reject(timeoutErr);
+          }
+        }, firstChunkTimeoutMs);
+      });
+
+      const runStreamAttempt = async (): Promise<StreamResult> => {
         const stream = await client.chat.completions.create(
           {
             model,
@@ -160,14 +178,22 @@ export async function streamChat({
             ...(formattedTools && formattedTools.length > 0 ? { tools: formattedTools } : {})
           },
           {
-            signal: controller.signal
+            signal: controller.signal,
+            timeout: firstChunkTimeoutMs,
+            maxRetries: 0
           }
         );
+        activeStream = stream;
 
         for await (const chunk of stream) {
           if (signal?.aborted) {
+            try { stream.controller?.abort(); } catch {}
             controller.abort();
             throw new Error('Client aborted request');
+          }
+          if (timedOut) {
+            try { stream.controller?.abort(); } catch {}
+            throw new Error(`Timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'`);
           }
 
           const delta = chunk.choices[0]?.delta;
@@ -240,6 +266,10 @@ export async function streamChat({
           functionCalls: parsedFunctionCalls.length > 0 ? parsedFunctionCalls : undefined,
           modelUsed: model
         };
+      };
+
+      try {
+        return await Promise.race([runStreamAttempt(), timeoutPromise]);
       } catch (err: any) {
         lastError = err;
         const errMsg = err?.message || String(err);
@@ -271,8 +301,8 @@ export async function streamChat({
           }
           await new Promise((r) => setTimeout(r, 1000));
         } else {
-          console.warn(`[LLMProvider] Attempts exhausted on '${model}'. Moving to next fallback model if available...`);
-          break; // Move to next fallback model
+          console.warn(`[LLMProvider] Moving immediately to next fallback model if available (failed model: '${model}')...`);
+          break; // Move immediately to next fallback model without hanging
         }
       } finally {
         if (signal) {

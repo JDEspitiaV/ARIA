@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AthleteProfile, CoachMethodologyDoc } from '../types';
+import { AthleteProfile, CoachMethodologyDoc, getPrimaryTargetEvent } from '../types';
 import { saveCoachMethodologyDoc } from '../lib/firebase';
 import { authFetch } from '../lib/authFetch';
 
@@ -49,7 +49,7 @@ export const CoachMethodologyModal: React.FC<CoachMethodologyModalProps> = ({
         body: JSON.stringify({
           title,
           content,
-          discipline: athlete.targetEvents?.[0] || 'Track and Field Sprint Biomechanics',
+          discipline: getPrimaryTargetEvent(athlete.targetEvents) || 'Track and Field Sprint Biomechanics',
           athleteId: athlete.id,
           userId: athlete.id
         })

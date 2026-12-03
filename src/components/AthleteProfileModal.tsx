@@ -2,7 +2,6 @@ import React, { useState, useEffect } from 'react';
 import {
   User,
   Trophy,
-  Calendar,
   X,
   Plus,
   Trash2,
@@ -10,14 +9,22 @@ import {
   Save,
   CheckCircle2,
   AlertCircle,
-  Activity
+  Activity,
+  Lock
 } from 'lucide-react';
 import {
+  ALL_DISCIPLINES,
   AthleteProfile,
+  MarkType,
   PersonalBestDetail,
-  PowerRecord
+  PowerRecord,
+  SEX_RESTRICTED_DISCIPLINES,
+  TargetEvent,
+  TimingType
 } from '../types';
 import { updateAthleteProfile } from '../lib/firebase';
+import { calculateAgeFromBirthDate } from '../lib/normalizeProfile';
+import { formatPbMark } from '../lib/timeUtils';
 import { BodyCompositionSection } from './BodyCompositionSection';
 
 interface AthleteProfileModalProps {
@@ -27,7 +34,7 @@ interface AthleteProfileModalProps {
   onClose: () => void;
 }
 
-type ProfileTab = 'identidad' | 'composicion' | 'pbs' | 'experiencia';
+type ProfileTab = 'identidad' | 'composicion' | 'pbs';
 
 function buildInitialPbDetails(athlete: AthleteProfile): Record<string, PersonalBestDetail> {
   const merged: Record<string, PersonalBestDetail> = {};
@@ -37,6 +44,8 @@ function buildInitialPbDetails(athlete: AthleteProfile): Record<string, Personal
         merged[event] = {
           mark,
           date: 'unknown',
+          markType: 'official',
+          timingType: 'electronic',
           source: 'manual'
         };
       }
@@ -45,12 +54,16 @@ function buildInitialPbDetails(athlete: AthleteProfile): Record<string, Personal
   if (athlete.personalBestDetails) {
     for (const [event, detail] of Object.entries(athlete.personalBestDetails)) {
       if (detail && typeof detail === 'object' && detail.mark) {
+        const resolvedMarkType: MarkType =
+          detail.markType || (detail.isOfficial === true ? 'official' : 'training');
         merged[event] = {
           mark: detail.mark,
           date: detail.date || 'unknown',
           ...(detail.competition ? { competition: detail.competition } : {}),
           ...(detail.location ? { location: detail.location } : {}),
           ...(detail.isOfficial !== undefined ? { isOfficial: detail.isOfficial } : {}),
+          markType: resolvedMarkType,
+          timingType: detail.timingType || 'electronic',
           source: detail.source || 'manual'
         };
       }
@@ -58,6 +71,30 @@ function buildInitialPbDetails(athlete: AthleteProfile): Record<string, Personal
   }
   return merged;
 }
+
+function getSortedTargetEvents(targetEvents?: Array<TargetEvent | string>): TargetEvent[] {
+  if (!Array.isArray(targetEvents)) return [];
+  return [...targetEvents]
+    .map((item, idx) =>
+      typeof item === 'string'
+        ? { event: item.trim(), priority: idx + 1 }
+        : { event: String(item?.event || '').trim(), priority: Number(item?.priority) || idx + 1 }
+    )
+    .filter((item) => item.event.length > 0)
+    .sort((a, b) => a.priority - b.priority)
+    .slice(0, 3);
+}
+
+const MARK_TYPE_LABELS: Record<MarkType, string> = {
+  official: 'Oficial',
+  training: 'Entrenamiento',
+  test: 'Test / Control'
+};
+
+const TIMING_TYPE_LABELS: Record<TimingType, string> = {
+  electronic: 'Electrónico',
+  manual: 'Manual'
+};
 
 export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   athlete,
@@ -70,20 +107,27 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
 
-  // Tab 1: Identidad state
+  // Tab 1: Identidad state (Name, Immutable Sex, Birth Date, Prioritized Target Events P1-P3, Experience)
+  const existingSex = athlete.anthropometrics?.sex ? String(athlete.anthropometrics.sex) : '';
+  const isSexLocked = Boolean(existingSex);
+  const isBirthDateLocked = Boolean(athlete.birthDate);
+  const manualExpEdits = athlete.manualExperienceEdits ?? 0;
+  const isExperienceLocked = manualExpEdits >= 2;
+
   const [isEditingIdentity, setIsEditingIdentity] = useState(false);
   const [name, setName] = useState(athlete.name || '');
-  const [sex, setSex] = useState(athlete.anthropometrics?.sex || 'MALE');
-  const [age, setAge] = useState<number>(athlete.anthropometrics?.age || 0);
-  const [heightCm, setHeightCm] = useState<number>(athlete.anthropometrics?.heightCm || 0);
-  const [weightKg, setWeightKg] = useState<number>(athlete.anthropometrics?.weightKg || 0);
-  const [inseamCm, setInseamCm] = useState<string>(
-    athlete.anthropometrics?.inseamCm !== null && athlete.anthropometrics?.inseamCm !== undefined
-      ? String(athlete.anthropometrics.inseamCm)
-      : ''
+  const [sex, setSex] = useState<string>(existingSex);
+  const [birthDate, setBirthDate] = useState<string>(athlete.birthDate || '');
+  const [yearsOfExperience, setYearsOfExperience] = useState<number | undefined>(
+    athlete.yearsOfExperience
   );
 
-  // Tab 2: PBs / PRs state
+  const initialEvents = getSortedTargetEvents(athlete.targetEvents);
+  const [primaryEvent, setPrimaryEvent] = useState<string>(initialEvents[0]?.event || '');
+  const [secondaryEvent, setSecondaryEvent] = useState<string>(initialEvents[1]?.event || '');
+  const [tertiaryEvent, setTertiaryEvent] = useState<string>(initialEvents[2]?.event || '');
+
+  // Tab 3: PBs / PRs state
   const [pbDetails, setPbDetails] = useState<Record<string, PersonalBestDetail>>(() =>
     buildInitialPbDetails(athlete)
   );
@@ -92,17 +136,15 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   const [newPbDate, setNewPbDate] = useState('');
   const [newPbComp, setNewPbComp] = useState('');
   const [newPbLoc, setNewPbLoc] = useState('');
-  const [newPbOfficial, setNewPbOfficial] = useState(false);
+  const [newPbMarkType, setNewPbMarkType] = useState<MarkType>('official');
+  const [newPbTimingType, setNewPbTimingType] = useState<TimingType>('electronic');
 
   const [powerRecords, setPowerRecords] = useState<PowerRecord[]>(athlete.powerRecords || []);
   const [newLiftName, setNewLiftName] = useState('');
   const [newLiftKg, setNewLiftKg] = useState('');
   const [newLiftDate, setNewLiftDate] = useState('');
-
-  // Tab 4: Experiencia state (single optional integer)
-  const [yearsOfExperience, setYearsOfExperience] = useState<number | undefined>(
-    athlete.yearsOfExperience
-  );
+  const [newLiftMarkType, setNewLiftMarkType] = useState<MarkType>('training');
+  const [newLiftTimingType, setNewLiftTimingType] = useState<TimingType>('manual');
 
   useEffect(() => {
     if (!isOpen) return;
@@ -111,15 +153,13 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     setIsEditingIdentity(false);
 
     setName(athlete.name || '');
-    setSex(athlete.anthropometrics?.sex || 'MALE');
-    setAge(athlete.anthropometrics?.age || 0);
-    setHeightCm(athlete.anthropometrics?.heightCm || 0);
-    setWeightKg(athlete.anthropometrics?.weightKg || 0);
-    setInseamCm(
-      athlete.anthropometrics?.inseamCm !== null && athlete.anthropometrics?.inseamCm !== undefined
-        ? String(athlete.anthropometrics.inseamCm)
-        : ''
-    );
+    setSex(athlete.anthropometrics?.sex ? String(athlete.anthropometrics.sex) : '');
+    setBirthDate(athlete.birthDate || '');
+
+    const sorted = getSortedTargetEvents(athlete.targetEvents);
+    setPrimaryEvent(sorted[0]?.event || '');
+    setSecondaryEvent(sorted[1]?.event || '');
+    setTertiaryEvent(sorted[2]?.event || '');
 
     setPbDetails(buildInitialPbDetails(athlete));
     setPowerRecords(athlete.powerRecords || []);
@@ -134,32 +174,90 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     setTimeout(() => setSaveSuccess(null), 3000);
   };
 
+  const displayTargetEvents = getSortedTargetEvents(athlete.targetEvents);
+  const computedDisplayAge = athlete.birthDate
+    ? calculateAgeFromBirthDate(athlete.birthDate)
+    : athlete.anthropometrics?.age || 0;
+  const effectiveSexForFilter = (isSexLocked ? existingSex : sex) || 'MALE';
+
   // Save Tab 1: Identidad
   const handleSaveIdentity = async () => {
+    if (!primaryEvent.trim()) {
+      setSaveError('El evento principal (Prioridad 1) es obligatorio.');
+      return;
+    }
+    if (!isSexLocked && !sex.trim()) {
+      setSaveError('Selecciona el sexo biológico antes de guardar (no podrá modificarse después).');
+      return;
+    }
+
     setIsSaving(true);
     setSaveError(null);
     try {
-      const parsedInseam = inseamCm.trim() ? parseFloat(inseamCm) : null;
+      // Sex is strictly immutable once present on profile
+      const finalSex = isSexLocked ? existingSex : sex.trim();
+      // Birth Date is read-only once set on profile
+      const finalBirthDate = isBirthDateLocked
+        ? athlete.birthDate!
+        : birthDate.trim();
+      const computedAge = finalBirthDate
+        ? calculateAgeFromBirthDate(finalBirthDate)
+        : athlete.anthropometrics?.age || 0;
+
+      // Build up to 3 deduplicated prioritized targetEvents
+      const rawSelections = [
+        { event: primaryEvent.trim(), priority: 1 },
+        ...(secondaryEvent.trim() ? [{ event: secondaryEvent.trim(), priority: 2 }] : []),
+        ...(tertiaryEvent.trim() ? [{ event: tertiaryEvent.trim(), priority: 3 }] : [])
+      ];
+      const seenEvents = new Set<string>();
+      const finalTargetEvents: TargetEvent[] = [];
+      for (const item of rawSelections) {
+        const key = item.event.toLowerCase();
+        if (!seenEvents.has(key)) {
+          seenEvents.add(key);
+          finalTargetEvents.push({
+            event: item.event,
+            priority: finalTargetEvents.length + 1
+          });
+        }
+      }
+
+      const normalizedYears =
+        yearsOfExperience !== undefined && Number.isFinite(yearsOfExperience)
+          ? Math.max(0, Math.min(60, Math.round(yearsOfExperience)))
+          : undefined;
+      const didExperienceChange =
+        !isExperienceLocked &&
+        normalizedYears !== undefined &&
+        normalizedYears !== athlete.yearsOfExperience;
+
       const updates: Partial<AthleteProfile> = {
         name: name.trim() || athlete.name,
+        ...(finalBirthDate ? { birthDate: finalBirthDate } : {}),
+        targetEvents: finalTargetEvents,
         anthropometrics: {
           ...athlete.anthropometrics,
-          sex,
-          age: Number(age) || 0,
-          heightCm: Number(heightCm) || 0,
-          weightKg: Number(weightKg) || 0,
-          inseamCm: parsedInseam && !isNaN(parsedInseam) && parsedInseam > 0 ? parsedInseam : null
-        }
+          ...(finalSex ? { sex: finalSex } : {}),
+          age: computedAge
+        },
+        ...(didExperienceChange
+          ? {
+              yearsOfExperience: normalizedYears,
+              manualExperienceEdits: manualExpEdits + 1,
+              lastExperienceUpdate: new Date().toISOString()
+            }
+          : {})
       };
 
       await updateAthleteProfile(athlete.id, updates);
-      setAthlete(prev => ({
+      setAthlete((prev) => ({
         ...prev,
         ...updates,
         anthropometrics: updates.anthropometrics!
       }));
       setIsEditingIdentity(false);
-      notifySaved('Identidad y biometría guardadas.');
+      notifySaved('Identidad y eventos prioritarios guardados.');
     } catch (err: any) {
       setSaveError(err?.message || 'Error guardando identidad en Firestore.');
     } finally {
@@ -167,23 +265,24 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     }
   };
 
-  // Tab 2 helpers
+  // Tab 3 helpers
   const handleUpdatePbField = (
     eventKey: string,
     field: keyof PersonalBestDetail,
     value: string | boolean
   ) => {
-    setPbDetails(prev => ({
+    setPbDetails((prev) => ({
       ...prev,
       [eventKey]: {
         ...prev[eventKey],
-        [field]: value
+        [field]: value,
+        ...(field === 'markType' ? { isOfficial: value === 'official' } : {})
       }
     }));
   };
 
   const handleDeletePb = (eventKey: string) => {
-    setPbDetails(prev => {
+    setPbDetails((prev) => {
       const next = { ...prev };
       delete next[eventKey];
       return next;
@@ -192,16 +291,20 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
   const handleAddPb = () => {
     const ev = newPbEvent.trim();
-    const mark = newPbMark.trim();
-    if (!ev || !mark) return;
-    setPbDetails(prev => ({
+    const rawMark = newPbMark.trim();
+    if (!ev || !rawMark) return;
+    const formattedMark = formatPbMark(ev, rawMark);
+
+    setPbDetails((prev) => ({
       ...prev,
       [ev]: {
-        mark,
+        mark: formattedMark,
         date: newPbDate || 'unknown',
         ...(newPbComp.trim() ? { competition: newPbComp.trim() } : {}),
         ...(newPbLoc.trim() ? { location: newPbLoc.trim() } : {}),
-        isOfficial: newPbOfficial,
+        markType: newPbMarkType,
+        timingType: newPbTimingType,
+        isOfficial: newPbMarkType === 'official',
         source: 'manual'
       }
     }));
@@ -210,34 +313,43 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     setNewPbDate('');
     setNewPbComp('');
     setNewPbLoc('');
-    setNewPbOfficial(false);
+    setNewPbMarkType('official');
+    setNewPbTimingType('electronic');
   };
 
-  const handleUpdatePowerRecord = (index: number, field: keyof PowerRecord, value: string | number) => {
-    setPowerRecords(prev =>
+  const handleUpdatePowerRecord = (
+    index: number,
+    field: keyof PowerRecord,
+    value: string | number
+  ) => {
+    setPowerRecords((prev) =>
       prev.map((rec, i) => (i === index ? { ...rec, [field]: value } : rec))
     );
   };
 
   const handleDeletePowerRecord = (index: number) => {
-    setPowerRecords(prev => prev.filter((_, i) => i !== index));
+    setPowerRecords((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleAddPowerRecord = () => {
     const lift = newLiftName.trim();
     const kg = parseFloat(newLiftKg);
     if (!lift || isNaN(kg)) return;
-    setPowerRecords(prev => [
+    setPowerRecords((prev) => [
       ...prev,
       {
         liftName: lift,
         maxKg: kg,
-        ...(newLiftDate ? { date: newLiftDate } : {})
+        ...(newLiftDate ? { date: newLiftDate } : {}),
+        markType: newLiftMarkType,
+        timingType: newLiftTimingType
       }
     ]);
     setNewLiftName('');
     setNewLiftKg('');
     setNewLiftDate('');
+    setNewLiftMarkType('training');
+    setNewLiftTimingType('manual');
   };
 
   const handleSavePbsAndPrs = async () => {
@@ -248,15 +360,22 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
       const cleanFlatPbs: Record<string, string> = {};
 
       for (const [k, detail] of Object.entries(pbDetails)) {
-        const mark = (detail?.mark || '').trim();
-        if (!mark) continue;
-        cleanFlatPbs[k] = mark;
+        const rawMark = (detail?.mark || '').trim();
+        if (!rawMark) continue;
+        const formattedMark = formatPbMark(k, rawMark);
+        const resolvedMarkType: MarkType =
+          detail.markType || (detail.isOfficial === true ? 'official' : 'training');
+        const resolvedTimingType: TimingType = detail.timingType || 'electronic';
+
+        cleanFlatPbs[k] = formattedMark;
         cleanDetails[k] = {
-          mark,
+          mark: formattedMark,
           date: (detail.date || '').trim() || 'unknown',
           ...(detail.competition?.trim() ? { competition: detail.competition.trim() } : {}),
           ...(detail.location?.trim() ? { location: detail.location.trim() } : {}),
-          ...(detail.isOfficial !== undefined ? { isOfficial: Boolean(detail.isOfficial) } : {}),
+          markType: resolvedMarkType,
+          timingType: resolvedTimingType,
+          isOfficial: resolvedMarkType === 'official',
           source: detail.source || 'manual'
         };
       }
@@ -271,12 +390,14 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
         if (!cleanDetails[oldKey]) firestoreDetails[oldKey] = null;
       }
 
-      const cleanPowerRecords = powerRecords
-        .filter(r => r.liftName.trim() && !isNaN(Number(r.maxKg)))
-        .map(r => ({
+      const cleanPowerRecords: PowerRecord[] = powerRecords
+        .filter((r) => r.liftName.trim() && !isNaN(Number(r.maxKg)))
+        .map((r) => ({
           liftName: r.liftName.trim(),
           maxKg: Number(r.maxKg),
-          ...(r.date?.trim() ? { date: r.date.trim() } : {})
+          ...(r.date?.trim() ? { date: r.date.trim() } : {}),
+          markType: r.markType || 'training',
+          timingType: r.timingType || 'manual'
         }));
 
       await updateAthleteProfile(athlete.id, {
@@ -285,7 +406,9 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
         powerRecords: cleanPowerRecords
       });
 
-      setAthlete(prev => ({
+      setPbDetails(cleanDetails);
+      setPowerRecords(cleanPowerRecords);
+      setAthlete((prev) => ({
         ...prev,
         personalBests: cleanFlatPbs,
         personalBestDetails: cleanDetails,
@@ -299,40 +422,25 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     }
   };
 
-  // Tab 4 helper: Experiencia
-  const handleSaveExperience = async () => {
-    setIsSaving(true);
-    setSaveError(null);
-    try {
-      const normalizedYears =
-        yearsOfExperience !== undefined && Number.isFinite(yearsOfExperience)
-          ? Math.max(0, Math.min(60, Math.round(yearsOfExperience)))
-          : undefined;
-
-      await updateAthleteProfile(
-        athlete.id,
-        normalizedYears !== undefined ? { yearsOfExperience: normalizedYears } : {}
-      );
-
-      setAthlete((prev) => {
-        if (normalizedYears !== undefined) {
-          return { ...prev, yearsOfExperience: normalizedYears };
-        }
-        const next = { ...prev };
-        delete next.yearsOfExperience;
-        return next;
-      });
-      notifySaved('Experiencia deportiva guardada.');
-    } catch (err: any) {
-      setSaveError(err?.message || 'Error guardando experiencia en Firestore.');
-    } finally {
-      setIsSaving(false);
-    }
-  };
+  const renderDisciplineOptions = () =>
+    ALL_DISCIPLINES.map((group) => (
+      <optgroup key={group.category} label={group.category}>
+        {group.disciplines.map((disc) => {
+          const restrictedTo = SEX_RESTRICTED_DISCIPLINES[disc];
+          const isRestricted = Boolean(restrictedTo && restrictedTo !== effectiveSexForFilter);
+          return (
+            <option key={disc} value={disc} disabled={isRestricted}>
+              {disc}
+              {isRestricted ? ` (${restrictedTo})` : ''}
+            </option>
+          );
+        })}
+      </optgroup>
+    ));
 
   return (
     <div className="fixed inset-0 z-50 bg-zinc-950/90 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-      <div className="w-full max-w-4xl bg-zinc-900 border border-emerald-500/40 rounded-2xl shadow-2xl p-5 sm:p-6 my-6 font-sans text-zinc-100">
+      <div className="w-full max-w-5xl bg-zinc-900 border border-emerald-500/40 rounded-2xl shadow-2xl p-5 sm:p-6 my-6 font-sans text-zinc-100">
         {/* Modal Header */}
         <div className="flex items-center justify-between gap-3 pb-4 border-b border-zinc-800">
           <div className="flex items-center gap-3">
@@ -396,18 +504,6 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
             <Trophy className="w-3.5 h-3.5" />
             <span>PBs / PRs</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('experiencia')}
-            className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 border transition-colors ${
-              activeTab === 'experiencia'
-                ? 'bg-emerald-500 text-zinc-950 border-emerald-400 font-bold'
-                : 'bg-zinc-950 text-zinc-300 border-zinc-800 hover:bg-zinc-800'
-            }`}
-          >
-            <Calendar className="w-3.5 h-3.5" />
-            <span>Experiencia</span>
-          </button>
         </div>
 
         {/* Status Banners */}
@@ -426,16 +522,16 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
         {/* Tab Content */}
         <div className="mt-4 max-h-[65vh] overflow-y-auto pr-1 space-y-5 font-mono text-xs">
-          {/* TAB 1: IDENTIDAD */}
+          {/* TAB 1: IDENTIDAD (Minimalist: Name, Immutable Sex, Birth Date, Prioritized Target Events) */}
           {activeTab === 'identidad' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
-                  Identidad y Biometría Base
+                  Identidad del Atleta
                 </h3>
                 <button
                   type="button"
-                  onClick={() => setIsEditingIdentity(prev => !prev)}
+                  onClick={() => setIsEditingIdentity((prev) => !prev)}
                   className="px-3 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 flex items-center gap-1.5 text-[11px]"
                 >
                   {isEditingIdentity ? <X className="w-3.5 h-3.5" /> : <Edit2 className="w-3.5 h-3.5" />}
@@ -444,7 +540,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               </div>
 
               {!isEditingIdentity ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 p-4 rounded-xl bg-zinc-950 border border-zinc-800">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 p-4 rounded-xl bg-zinc-950 border border-zinc-800">
                   <div>
                     <div className="text-[10px] text-zinc-500 uppercase">Nombre</div>
                     <div className="text-zinc-100 font-semibold mt-0.5">{athlete.name}</div>
@@ -455,38 +551,73 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                   </div>
                   <div>
                     <div className="text-[10px] text-zinc-500 uppercase">Rol</div>
-                    <div className="text-emerald-400 font-semibold mt-0.5">{athlete.role || 'ATHLETE'}</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 uppercase">Sexo</div>
-                    <div className="text-zinc-100 mt-0.5">{athlete.anthropometrics?.sex || 'N/A'}</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 uppercase">Edad</div>
-                    <div className="text-zinc-100 mt-0.5">{athlete.anthropometrics?.age || 0} años</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 uppercase">Estatura</div>
-                    <div className="text-zinc-100 mt-0.5">{athlete.anthropometrics?.heightCm || 0} cm</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 uppercase">Peso</div>
-                    <div className="text-zinc-100 mt-0.5">{athlete.anthropometrics?.weightKg || 0} kg</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-zinc-500 uppercase">Entrepierna (Inseam)</div>
-                    <div className="text-zinc-100 mt-0.5">
-                      {athlete.anthropometrics?.inseamCm ? `${athlete.anthropometrics.inseamCm} cm` : 'N/A'}
+                    <div className="text-emerald-400 font-semibold mt-0.5">
+                      {athlete.role || 'ATHLETE'}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-zinc-500 uppercase">Eventos</div>
-                    <div className="text-cyan-300 mt-0.5">{(athlete.targetEvents || []).join(', ') || 'N/A'}</div>
+                    <div className="text-[10px] text-zinc-500 uppercase">Sexo (Inmutable)</div>
+                    <div className="mt-1">
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-200 text-[11px]">
+                        <Lock className="w-3 h-3 text-emerald-400" />
+                        <span>{existingSex || 'No definido'}</span>
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-zinc-500 uppercase">Fecha de Nacimiento</div>
+                    <div className="text-zinc-100 mt-0.5 flex items-center gap-1.5">
+                      <span>{athlete.birthDate || 'No registrada'}</span>
+                      {computedDisplayAge > 0 && (
+                        <span className="text-[11px] text-zinc-400">({computedDisplayAge} años)</span>
+                      )}
+                      {isBirthDateLocked && (
+                        <span title="Fecha de nacimiento bloqueada tras registro inicial">
+                          <Lock className="w-3 h-3 text-zinc-500" />
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-zinc-500 uppercase">Años de Experiencia</div>
+                    <div className="text-zinc-100 mt-0.5 flex items-center gap-1.5">
+                      <span>
+                        {athlete.yearsOfExperience !== undefined
+                          ? `${athlete.yearsOfExperience} años`
+                          : 'No registrado'}
+                      </span>
+                      {isExperienceLocked && (
+                        <span title="La experiencia se actualiza automáticamente cada 31 de enero. Has alcanzado el límite de ediciones manuales.">
+                          <Lock className="w-3 h-3 text-amber-400" />
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <div className="text-[10px] text-zinc-500 uppercase">Eventos Objetivo (P1–P3)</div>
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      {displayTargetEvents.length === 0 ? (
+                        <span className="text-zinc-500">N/A</span>
+                      ) : (
+                        displayTargetEvents.map((ev) => (
+                          <span
+                            key={`${ev.priority}-${ev.event}`}
+                            className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                              ev.priority === 1
+                                ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-300'
+                                : 'bg-zinc-900 border-zinc-700 text-cyan-300'
+                            }`}
+                          >
+                            P{ev.priority}: {ev.event}
+                          </span>
+                        ))
+                      )}
+                    </div>
                   </div>
                 </div>
               ) : (
                 <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     <div>
                       <label className="block text-[11px] text-zinc-400 mb-1">Nombre</label>
                       <input
@@ -496,55 +627,156 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                         className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                       />
                     </div>
+
                     <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">Sexo</label>
-                      <select
-                        value={sex}
-                        onChange={(e) => setSex(e.target.value)}
-                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                      <label className="block text-[11px] text-zinc-400 mb-1">
+                        Sexo Biológico {isSexLocked ? '(Bloqueado)' : '(Selección Única)'}
+                      </label>
+                      {isSexLocked ? (
+                        <div className="w-full bg-zinc-900/60 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-zinc-300 flex items-center justify-between">
+                          <span className="font-semibold">{existingSex}</span>
+                          <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                        </div>
+                      ) : (
+                        <select
+                          value={sex}
+                          onChange={(e) => setSex(e.target.value)}
+                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                        >
+                          <option value="">Seleccionar...</option>
+                          <option value="MALE">MALE</option>
+                          <option value="FEMALE">FEMALE</option>
+                        </select>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">
+                        Fecha de Nacimiento {isBirthDateLocked ? '(Bloqueada)' : ''}
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="date"
+                          value={birthDate}
+                          disabled={isBirthDateLocked}
+                          onChange={(e) => setBirthDate(e.target.value)}
+                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
+                        />
+                      </div>
+                      {birthDate && (
+                        <p className="text-[10px] text-zinc-500 mt-1">
+                          Edad calculada: {calculateAgeFromBirthDate(birthDate)} años
+                          {isBirthDateLocked ? ' · Solo editable una vez' : ''}
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        className="flex items-center justify-between gap-1 text-[11px] text-zinc-400 mb-1"
+                        title={
+                          isExperienceLocked
+                            ? 'La experiencia se actualiza automáticamente cada 31 de enero. Has alcanzado el límite de ediciones manuales.'
+                            : `Ediciones manuales usadas: ${manualExpEdits}/2`
+                        }
                       >
-                        <option value="MALE">MALE</option>
-                        <option value="FEMALE">FEMALE</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">Edad (años)</label>
+                        <span>Experiencia (años)</span>
+                        {isExperienceLocked ? (
+                          <span
+                            className="inline-flex items-center gap-1 text-[10px] text-amber-400 cursor-help"
+                            title="La experiencia se actualiza automáticamente cada 31 de enero. Has alcanzado el límite de ediciones manuales."
+                          >
+                            <Lock className="w-3 h-3" />
+                            <span>Bloqueado</span>
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-zinc-500">{manualExpEdits}/2</span>
+                        )}
+                      </label>
                       <input
                         type="number"
-                        value={age}
-                        onChange={(e) => setAge(parseInt(e.target.value, 10) || 0)}
-                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                        min="0"
+                        max="60"
+                        disabled={isExperienceLocked}
+                        title={
+                          isExperienceLocked
+                            ? 'La experiencia se actualiza automáticamente cada 31 de enero. Has alcanzado el límite de ediciones manuales.'
+                            : undefined
+                        }
+                        value={yearsOfExperience ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (!raw) {
+                            setYearsOfExperience(undefined);
+                            return;
+                          }
+                          const parsed = parseInt(raw, 10);
+                          if (!isNaN(parsed) && parsed >= 0) {
+                            setYearsOfExperience(Math.min(60, parsed));
+                          }
+                        }}
+                        placeholder="Ej. 6"
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 tabular-nums focus:border-emerald-500 focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
                       />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">Estatura (cm)</label>
-                      <input
-                        type="number"
-                        value={heightCm}
-                        onChange={(e) => setHeightCm(parseFloat(e.target.value) || 0)}
-                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">Peso (kg)</label>
-                      <input
-                        type="number"
-                        value={weightKg}
-                        onChange={(e) => setWeightKg(parseFloat(e.target.value) || 0)}
-                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">Entrepierna / Inseam (cm)</label>
-                      <input
-                        type="number"
-                        value={inseamCm}
-                        onChange={(e) => setInseamCm(e.target.value)}
-                        placeholder="Opcional"
-                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                      />
+                      <p className="text-[10px] text-zinc-500 mt-1">
+                        {isExperienceLocked
+                          ? 'Auto-incremento cada 31 de enero.'
+                          : 'Máx. 2 ediciones manuales.'}
+                      </p>
                     </div>
                   </div>
+
+                  {/* Target Events Priority 1 to 3 */}
+                  <div className="pt-3 border-t border-zinc-800 space-y-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-cyan-400">
+                      Jerarquía de Eventos Objetivo (Máximo 3)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-emerald-300 mb-1">
+                          Primary Event (Priority 1) *
+                        </label>
+                        <select
+                          value={primaryEvent}
+                          onChange={(e) => setPrimaryEvent(e.target.value)}
+                          required
+                          className="w-full bg-zinc-900 border border-emerald-600/60 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-400 focus:outline-none"
+                        >
+                          <option value="">Seleccionar evento principal...</option>
+                          {renderDisciplineOptions()}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">
+                          Secondary Event (Priority 2)
+                        </label>
+                        <select
+                          value={secondaryEvent}
+                          onChange={(e) => setSecondaryEvent(e.target.value)}
+                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                        >
+                          <option value="">Opcional (Ninguno)</option>
+                          {renderDisciplineOptions()}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">
+                          Tertiary Event (Priority 3)
+                        </label>
+                        <select
+                          value={tertiaryEvent}
+                          onChange={(e) => setTertiaryEvent(e.target.value)}
+                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                        >
+                          <option value="">Opcional (Ninguno)</option>
+                          {renderDisciplineOptions()}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="flex justify-end">
                     <button
                       type="button"
@@ -571,108 +803,169 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
             <div className="space-y-5">
               {/* Track PBs Table */}
               <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 space-y-3">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
-                  Marcas Personales (PBs de Pista y Campo)
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                    Marcas Personales (PBs de Pista y Campo)
+                  </h3>
+                  <span className="text-[10px] text-zinc-500">
+                    &gt;=400m se formatea M:SS.ms · Saltos/Lanzamientos en metros
+                  </span>
+                </div>
+
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-zinc-800 text-[10px] text-zinc-400 uppercase">
                         <th className="py-2 pr-2">Evento</th>
                         <th className="py-2 pr-2">Marca</th>
+                        <th className="py-2 pr-2">Tipo</th>
+                        <th className="py-2 pr-2">Timing</th>
                         <th className="py-2 pr-2">Fecha</th>
                         <th className="py-2 pr-2">Competencia</th>
                         <th className="py-2 pr-2">Ciudad / Sede</th>
-                        <th className="py-2 pr-2 text-center">Oficial</th>
                         <th className="py-2 text-right">Eliminar</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-800/70">
                       {Object.entries(pbDetails).length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="py-3 text-zinc-500 text-center">
+                          <td colSpan={8} className="py-3 text-zinc-500 text-center">
                             No hay PBs registrados todavía.
                           </td>
                         </tr>
                       ) : (
-                        Object.entries(pbDetails).map(([eventKey, detail]) => (
-                          <tr key={eventKey} className="align-middle">
-                            <td className="py-2 pr-2 font-bold text-cyan-300 whitespace-nowrap">{eventKey}</td>
-                            <td className="py-2 pr-2">
-                              <input
-                                type="text"
-                                value={detail.mark}
-                                onChange={(e) => handleUpdatePbField(eventKey, 'mark', e.target.value)}
-                                className="w-24 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                              />
-                            </td>
-                            <td className="py-2 pr-2">
-                              <input
-                                type="date"
-                                value={detail.date && detail.date !== 'unknown' ? detail.date : ''}
-                                onChange={(e) => handleUpdatePbField(eventKey, 'date', e.target.value || 'unknown')}
-                                className="w-32 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-200 focus:border-emerald-500 focus:outline-none"
-                              />
-                            </td>
-                            <td className="py-2 pr-2">
-                              <input
-                                type="text"
-                                value={detail.competition || ''}
-                                onChange={(e) => handleUpdatePbField(eventKey, 'competition', e.target.value)}
-                                placeholder="Campeonato..."
-                                className="w-36 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                              />
-                            </td>
-                            <td className="py-2 pr-2">
-                              <input
-                                type="text"
-                                value={detail.location || ''}
-                                onChange={(e) => handleUpdatePbField(eventKey, 'location', e.target.value)}
-                                placeholder="Ciudad..."
-                                className="w-28 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                              />
-                            </td>
-                            <td className="py-2 pr-2 text-center">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(detail.isOfficial)}
-                                onChange={(e) => handleUpdatePbField(eventKey, 'isOfficial', e.target.checked)}
-                                className="accent-emerald-500 w-4 h-4"
-                              />
-                            </td>
-                            <td className="py-2 text-right">
-                              <button
-                                type="button"
-                                onClick={() => handleDeletePb(eventKey)}
-                                className="p-1 rounded hover:bg-zinc-800 text-zinc-500 hover:text-red-400"
-                                title={`Eliminar ${eventKey}`}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))
+                        Object.entries(pbDetails).map(([eventKey, detail]) => {
+                          const currentMarkType: MarkType =
+                            detail.markType || (detail.isOfficial ? 'official' : 'training');
+                          const currentTimingType: TimingType = detail.timingType || 'electronic';
+
+                          return (
+                            <tr key={eventKey} className="align-middle">
+                              <td className="py-2 pr-2 font-bold text-cyan-300 whitespace-nowrap">
+                                {eventKey}
+                              </td>
+                              <td className="py-2 pr-2">
+                                <input
+                                  type="text"
+                                  value={detail.mark}
+                                  onChange={(e) => handleUpdatePbField(eventKey, 'mark', e.target.value)}
+                                  className="w-24 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 tabular-nums focus:border-emerald-500 focus:outline-none"
+                                />
+                              </td>
+                              <td className="py-2 pr-2">
+                                <select
+                                  value={currentMarkType}
+                                  onChange={(e) =>
+                                    handleUpdatePbField(eventKey, 'markType', e.target.value as MarkType)
+                                  }
+                                  className="bg-zinc-900 border border-zinc-700 rounded px-1.5 py-1 text-zinc-200 text-[11px] focus:border-emerald-500 focus:outline-none"
+                                >
+                                  <option value="official">{MARK_TYPE_LABELS.official}</option>
+                                  <option value="training">{MARK_TYPE_LABELS.training}</option>
+                                  <option value="test">{MARK_TYPE_LABELS.test}</option>
+                                </select>
+                              </td>
+                              <td className="py-2 pr-2">
+                                <select
+                                  value={currentTimingType}
+                                  onChange={(e) =>
+                                    handleUpdatePbField(
+                                      eventKey,
+                                      'timingType',
+                                      e.target.value as TimingType
+                                    )
+                                  }
+                                  className="bg-zinc-900 border border-zinc-700 rounded px-1.5 py-1 text-zinc-200 text-[11px] focus:border-emerald-500 focus:outline-none"
+                                >
+                                  <option value="electronic">{TIMING_TYPE_LABELS.electronic}</option>
+                                  <option value="manual">{TIMING_TYPE_LABELS.manual}</option>
+                                </select>
+                              </td>
+                              <td className="py-2 pr-2">
+                                <input
+                                  type="date"
+                                  value={detail.date && detail.date !== 'unknown' ? detail.date : ''}
+                                  onChange={(e) =>
+                                    handleUpdatePbField(eventKey, 'date', e.target.value || 'unknown')
+                                  }
+                                  className="w-32 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-200 focus:border-emerald-500 focus:outline-none"
+                                />
+                              </td>
+                              <td className="py-2 pr-2">
+                                <input
+                                  type="text"
+                                  value={detail.competition || ''}
+                                  onChange={(e) =>
+                                    handleUpdatePbField(eventKey, 'competition', e.target.value)
+                                  }
+                                  placeholder="Campeonato..."
+                                  className="w-32 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                                />
+                              </td>
+                              <td className="py-2 pr-2">
+                                <input
+                                  type="text"
+                                  value={detail.location || ''}
+                                  onChange={(e) =>
+                                    handleUpdatePbField(eventKey, 'location', e.target.value)
+                                  }
+                                  placeholder="Ciudad / Sede..."
+                                  className="w-28 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                                />
+                              </td>
+                              <td className="py-2 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePb(eventKey)}
+                                  className="p-1 rounded hover:bg-zinc-800 text-zinc-500 hover:text-red-400"
+                                  title={`Eliminar ${eventKey}`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
                       )}
                     </tbody>
                   </table>
                 </div>
 
                 {/* Add PB Row */}
-                <div className="pt-3 border-t border-zinc-800 grid grid-cols-2 sm:grid-cols-6 gap-2 items-center">
+                <div className="pt-3 border-t border-zinc-800 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 items-center">
                   <input
                     type="text"
                     value={newPbEvent}
                     onChange={(e) => setNewPbEvent(e.target.value)}
-                    placeholder="Evento (ej. 100m)"
+                    placeholder="Evento (ej. 800m)"
                     className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   />
                   <input
                     type="text"
                     value={newPbMark}
                     onChange={(e) => setNewPbMark(e.target.value)}
-                    placeholder="Marca (ej. 10.45s)"
+                    placeholder="Marca (1:52.40 / 7.92m)"
                     className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   />
+                  <select
+                    value={newPbMarkType}
+                    onChange={(e) => setNewPbMarkType(e.target.value as MarkType)}
+                    aria-label="Mark Type"
+                    className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="official">Oficial</option>
+                    <option value="training">Entrenamiento</option>
+                    <option value="test">Test / Control</option>
+                  </select>
+                  <select
+                    value={newPbTimingType}
+                    onChange={(e) => setNewPbTimingType(e.target.value as TimingType)}
+                    aria-label="Timing Type"
+                    className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="electronic">Electrónico</option>
+                    <option value="manual">Manual</option>
+                  </select>
                   <input
                     type="date"
                     value={newPbDate}
@@ -686,24 +979,13 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                     placeholder="Competencia"
                     className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   />
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={newPbLoc}
-                      onChange={(e) => setNewPbLoc(e.target.value)}
-                      placeholder="Sede"
-                      className="w-full bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                    />
-                    <label className="flex items-center gap-1 text-[10px] text-zinc-400 shrink-0">
-                      <input
-                        type="checkbox"
-                        checked={newPbOfficial}
-                        onChange={(e) => setNewPbOfficial(e.target.checked)}
-                        className="accent-emerald-500"
-                      />
-                      Of.
-                    </label>
-                  </div>
+                  <input
+                    type="text"
+                    value={newPbLoc}
+                    onChange={(e) => setNewPbLoc(e.target.value)}
+                    placeholder="Ciudad / Sede"
+                    className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  />
                   <button
                     type="button"
                     onClick={handleAddPb}
@@ -726,6 +1008,8 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                       <tr className="border-b border-zinc-800 text-[10px] text-zinc-400 uppercase">
                         <th className="py-2 pr-2">Ejercicio</th>
                         <th className="py-2 pr-2">Máximo (kg)</th>
+                        <th className="py-2 pr-2">Tipo</th>
+                        <th className="py-2 pr-2">Timing</th>
                         <th className="py-2 pr-2">Fecha</th>
                         <th className="py-2 text-right">Eliminar</th>
                       </tr>
@@ -733,7 +1017,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                     <tbody className="divide-y divide-zinc-800/70">
                       {powerRecords.length === 0 ? (
                         <tr>
-                          <td colSpan={4} className="py-3 text-zinc-500 text-center">
+                          <td colSpan={6} className="py-3 text-zinc-500 text-center">
                             No hay Power Records registrados todavía.
                           </td>
                         </tr>
@@ -744,23 +1028,58 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                               <input
                                 type="text"
                                 value={rec.liftName}
-                                onChange={(e) => handleUpdatePowerRecord(idx, 'liftName', e.target.value)}
-                                className="w-44 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                                onChange={(e) =>
+                                  handleUpdatePowerRecord(idx, 'liftName', e.target.value)
+                                }
+                                className="w-40 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                               />
                             </td>
                             <td className="py-2 pr-2">
                               <input
                                 type="number"
                                 value={rec.maxKg}
-                                onChange={(e) => handleUpdatePowerRecord(idx, 'maxKg', parseFloat(e.target.value) || 0)}
-                                className="w-24 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                                onChange={(e) =>
+                                  handleUpdatePowerRecord(
+                                    idx,
+                                    'maxKg',
+                                    parseFloat(e.target.value) || 0
+                                  )
+                                }
+                                className="w-24 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-100 tabular-nums focus:border-emerald-500 focus:outline-none"
                               />
+                            </td>
+                            <td className="py-2 pr-2">
+                              <select
+                                value={rec.markType || 'training'}
+                                onChange={(e) =>
+                                  handleUpdatePowerRecord(idx, 'markType', e.target.value)
+                                }
+                                className="bg-zinc-900 border border-zinc-700 rounded px-1.5 py-1 text-zinc-200 text-[11px] focus:border-emerald-500 focus:outline-none"
+                              >
+                                <option value="official">Oficial</option>
+                                <option value="training">Entrenamiento</option>
+                                <option value="test">Test / Control</option>
+                              </select>
+                            </td>
+                            <td className="py-2 pr-2">
+                              <select
+                                value={rec.timingType || 'manual'}
+                                onChange={(e) =>
+                                  handleUpdatePowerRecord(idx, 'timingType', e.target.value)
+                                }
+                                className="bg-zinc-900 border border-zinc-700 rounded px-1.5 py-1 text-zinc-200 text-[11px] focus:border-emerald-500 focus:outline-none"
+                              >
+                                <option value="electronic">Electrónico</option>
+                                <option value="manual">Manual</option>
+                              </select>
                             </td>
                             <td className="py-2 pr-2">
                               <input
                                 type="text"
                                 value={rec.date || ''}
-                                onChange={(e) => handleUpdatePowerRecord(idx, 'date', e.target.value)}
+                                onChange={(e) =>
+                                  handleUpdatePowerRecord(idx, 'date', e.target.value)
+                                }
                                 placeholder="YYYY-MM-DD"
                                 className="w-32 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-zinc-200 focus:border-emerald-500 focus:outline-none"
                               />
@@ -782,13 +1101,13 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                 </div>
 
                 {/* Add PR Row */}
-                <div className="pt-3 border-t border-zinc-800 grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <div className="pt-3 border-t border-zinc-800 grid grid-cols-1 sm:grid-cols-6 gap-2">
                   <input
                     type="text"
                     value={newLiftName}
                     onChange={(e) => setNewLiftName(e.target.value)}
                     placeholder="Ejercicio (ej. Hang Clean)"
-                    className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                    className="sm:col-span-2 bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   />
                   <input
                     type="number"
@@ -797,20 +1116,39 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                     placeholder="Peso (kg)"
                     className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   />
-                  <input
-                    type="date"
-                    value={newLiftDate}
-                    onChange={(e) => setNewLiftDate(e.target.value)}
-                    className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-200 focus:border-emerald-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleAddPowerRecord}
-                    className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-cyan-400 font-bold flex items-center justify-center gap-1"
+                  <select
+                    value={newLiftMarkType}
+                    onChange={(e) => setNewLiftMarkType(e.target.value as MarkType)}
+                    className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add PR</span>
-                  </button>
+                    <option value="official">Oficial</option>
+                    <option value="training">Entrenamiento</option>
+                    <option value="test">Test / Control</option>
+                  </select>
+                  <select
+                    value={newLiftTimingType}
+                    onChange={(e) => setNewLiftTimingType(e.target.value as TimingType)}
+                    className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="electronic">Electrónico</option>
+                    <option value="manual">Manual</option>
+                  </select>
+                  <div className="flex gap-2">
+                    <input
+                      type="date"
+                      value={newLiftDate}
+                      onChange={(e) => setNewLiftDate(e.target.value)}
+                      className="min-w-0 flex-1 bg-zinc-900 border border-zinc-700 rounded px-2 py-1.5 text-zinc-200 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddPowerRecord}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-cyan-400 font-bold flex items-center justify-center gap-1 shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add PR</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -823,56 +1161,6 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                 >
                   <Save className="w-4 h-4" />
                   <span>{isSaving ? 'Guardando...' : 'Guardar PBs y PRs'}</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* TAB 4: EXPERIENCIA DEPORTIVA */}
-          {activeTab === 'experiencia' && (
-            <div className="space-y-4">
-              <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 space-y-3">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
-                  Experiencia Deportiva
-                </h3>
-                <div className="max-w-xs">
-                  <label className="block text-[11px] text-zinc-300 mb-1">
-                    Años de experiencia deportiva
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="60"
-                    value={yearsOfExperience ?? ''}
-                    onChange={(e) => {
-                      const raw = e.target.value.trim();
-                      if (!raw) {
-                        setYearsOfExperience(undefined);
-                        return;
-                      }
-                      const parsed = parseInt(raw, 10);
-                      if (!isNaN(parsed) && parsed >= 0) {
-                        setYearsOfExperience(Math.min(60, parsed));
-                      }
-                    }}
-                    placeholder="Ej. 6"
-                    className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-zinc-100 tabular-nums focus:border-emerald-500 focus:outline-none"
-                  />
-                  <p className="text-xs text-zinc-500 mt-1.5">
-                    Número entero de años entrenando atletismo. Sin fechas, sin hitos.
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={handleSaveExperience}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center gap-2 disabled:opacity-50"
-                >
-                  <Save className="w-4 h-4" />
-                  <span>{isSaving ? 'Guardando...' : 'Guardar Experiencia'}</span>
                 </button>
               </div>
             </div>

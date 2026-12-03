@@ -315,7 +315,10 @@ export async function initializeUserRecord(user: User): Promise<AthleteProfile> 
     role: 'ATHLETE',
     clubId: null,
     anthropometrics: { heightCm: 0, weightKg: 0, inseamCm: 0, age: 0, sex: 'MALE' },
-    targetEvents: ['100m', '200m'],
+    targetEvents: [
+      { event: '100m', priority: 1 },
+      { event: '200m', priority: 2 }
+    ],
     personalBests: {},
     powerRecords: [],
     activeInjuries: [],
@@ -341,7 +344,7 @@ function flattenToDotNotation(obj: any, prefix = ''): any {
       return acc;
     }
     const pre = prefix.length ? prefix + '.' : '';
-    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    if (typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length > 0) {
       Object.assign(acc, flattenToDotNotation(value, pre + k));
     } else {
       acc[pre + k] = sanitizeForFirestore(value);
@@ -351,13 +354,23 @@ function flattenToDotNotation(obj: any, prefix = ''): any {
 }
 
 /**
- * Persists updated athlete parameters directly to Firestore using merge-safe setDoc with dot-notation.
+ * Persists updated athlete parameters directly to Firestore using merge-safe dot-notation updates.
  */
 export async function updateAthleteProfile(
   athleteId: string, 
   updates: Partial<AthleteProfile>
 ): Promise<void> {
   const profileRef = doc(db, 'users', athleteId);
+
+  let existingData: Record<string, any> | null = null;
+  let docExists = false;
+  try {
+    const existingSnap = await getDoc(profileRef);
+    docExists = existingSnap.exists();
+    existingData = docExists ? (existingSnap.data() as Record<string, any>) : null;
+  } catch {
+    existingData = null;
+  }
 
   const sensitiveUpdates: Record<string, unknown> = {};
   const plaintextUpdates: Record<string, any> = {};
@@ -372,12 +385,21 @@ export async function updateAthleteProfile(
     const encrypted = await encryptProfileFieldsOnServer(sensitiveUpdates);
     Object.assign(plaintextUpdates, encrypted);
   }
-  
-  const flatUpdates = flattenToDotNotation(plaintextUpdates);
-  flatUpdates.updatedAt = new Date().toISOString();
 
-  // Enforce merge: true explicitly
-  await setDoc(profileRef, sanitizeForFirestore(flatUpdates), { merge: true });
+  const finalUpdates: Record<string, any> = {
+    ...plaintextUpdates,
+    role: updates.role || existingData?.role || 'ATHLETE',
+    clubId: updates.clubId !== undefined ? updates.clubId : (existingData?.clubId ?? null),
+    updatedAt: new Date().toISOString()
+  };
+
+  const flatUpdates = flattenToDotNotation(finalUpdates);
+
+  if (docExists) {
+    await updateDoc(profileRef, sanitizeForFirestore(flatUpdates));
+  } else {
+    await setDoc(profileRef, sanitizeForFirestore(finalUpdates), { merge: true });
+  }
 }
 
 export async function getChatThreads(userId: string): Promise<ChatThread[]> {

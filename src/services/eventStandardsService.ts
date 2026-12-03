@@ -6,6 +6,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { TargetEvent, getTargetEventNames } from '../types';
 
 export interface EventReferenceStandard {
   id: string;
@@ -88,11 +89,12 @@ export function loadLocalReferenceStandards(): EventReferenceStandard[] {
  * Finds the most relevant event reference standard for an athlete given their target events and query.
  */
 export function getRelevantEventStandard(
-  athleteEvents: string[] = [],
+  athleteEvents: Array<TargetEvent | string> = [],
   query: string = ''
 ): EventReferenceStandard | null {
   const standards = loadLocalReferenceStandards();
-  const searchCorpus = ` ${athleteEvents.join(' ')} ${query} `.toLowerCase();
+  const normalizedEventNames = getTargetEventNames(athleteEvents);
+  const searchCorpus = ` ${normalizedEventNames.join(' ')} ${query} `.toLowerCase();
 
   for (const std of standards) {
     for (const kw of std.keywords) {

@@ -16,14 +16,11 @@ function logSciNotice(source: string, error: any) {
  *
  * Integrated Sources:
  * 1. PubMed (NCBI Entrez API)
- * 2. OpenAlex API
- * 3. Europe PMC API
+ * 2. Europe PMC API
+ * 3. OpenAlex API
  * 4. Crossref API (Polite Pool)
- * 5. CORE API
- * 6. arXiv API
- * 7. OpenReview API
- * 8. BMC / DOAJ Open Access API
- * 9. ClinicalTrials.gov v2 API
+ * 5. BMC / DOAJ Open Access API
+ * 6. ClinicalTrials.gov v2 API
  */
 
 export interface LiteratureItem {
@@ -43,9 +40,6 @@ export interface LiteratureItem {
     | 'OpenAlex' 
     | 'EuropePMC' 
     | 'Crossref' 
-    | 'CORE' 
-    | 'arXiv' 
-    | 'OpenReview' 
     | 'BMC_DOAJ' 
     | 'ClinicalTrials';
   score?: number;
@@ -138,7 +132,7 @@ export async function fetchPubMedLiteratureRaw(query: string): Promise<Literatur
     const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${encodeURIComponent(query)}&retmode=json&retmax=6`;
     const searchRes = await fetch(searchUrl, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
+      signal: AbortSignal.timeout(8000)
     });
     if (!searchRes.ok) return [];
     
@@ -149,7 +143,7 @@ export async function fetchPubMedLiteratureRaw(query: string): Promise<Literatur
     const summaryUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id=${ids.join(',')}&retmode=json&version=2`;
     const summaryRes = await fetch(summaryUrl, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
+      signal: AbortSignal.timeout(8000)
     });
     if (!summaryRes.ok) return [];
 
@@ -192,7 +186,7 @@ export async function fetchOpenAlexLiteratureRaw(query: string): Promise<Literat
     const url = `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per_page=6`;
     const response = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
+      signal: AbortSignal.timeout(8000)
     });
     if (!response.ok) return [];
 
@@ -239,7 +233,7 @@ export async function fetchEuropePMCLiteratureRaw(query: string): Promise<Litera
     const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(query)}&format=json&pageSize=6&resultType=lite`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
+      signal: AbortSignal.timeout(8000)
     });
     if (!res.ok) return [];
 
@@ -279,7 +273,7 @@ export async function fetchCrossrefLiteratureRaw(query: string): Promise<Literat
       headers: { 
         'User-Agent': `STRIDES-Engine/1.0 (mailto:${mailto})` 
       },
-      signal: AbortSignal.timeout(1500)
+      signal: AbortSignal.timeout(8000)
     });
     
     if (!res.ok) return [];
@@ -313,139 +307,14 @@ export async function fetchCrossrefLiteratureRaw(query: string): Promise<Literat
 }
 
 /**
- * 5. CORE API Fetcher (Supports CORE_API_KEY with graceful degradation)
- */
-export async function fetchCoreLiteratureRaw(query: string): Promise<LiteratureItem[]> {
-  try {
-    const apiKey = process.env.CORE_API_KEY;
-    if (!apiKey) return []; // CORE requires API key for v3 queries
-
-    const url = `https://api.core.ac.uk/v3/search/works?q=${encodeURIComponent(query)}&limit=5`;
-    const res = await fetch(url, {
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'User-Agent': 'STRIDES-Engine/1.0'
-      },
-      signal: AbortSignal.timeout(1500)
-    });
-
-    if (!res.ok) return [];
-
-    const data = await res.json();
-    const results = data?.results || [];
-
-    return results.map((work: any) => ({
-      id: `core-${work.id || Math.random().toString(36).substring(2, 9)}`,
-      title: work.title || 'Untitled CORE Paper',
-      abstract: work.abstract || 'CORE Open Access Research Record',
-      year: String(work.yearPublished || '2024'),
-      authors: Array.isArray(work.authors) ? work.authors.map((a: any) => a.name).join(', ') : 'CORE Authors',
-      doi: work.doi || '',
-      url: work.downloadUrl || (work.doi ? `https://doi.org/${work.doi}` : undefined),
-      source: 'CORE' as const
-    }));
-  } catch (error) {
-    logSciNotice('CORE API', error);
-    return [];
-  }
-}
-
-/**
- * 6. arXiv API Fetcher (Keyless Open Science XML)
- */
-export async function fetchArxivLiteratureRaw(query: string): Promise<LiteratureItem[]> {
-  try {
-    const url = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(query)}&start=0&max_results=5`;
-    const res = await fetch(url, { 
-      headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
-    });
-    if (!res.ok) return [];
-
-    const xml = await res.text();
-    const entries = xml.split('<entry>');
-    if (entries.length <= 1) return [];
-
-    const items: LiteratureItem[] = [];
-    for (let i = 1; i < entries.length; i++) {
-      const entry = entries[i];
-      const titleMatch = entry.match(/<title>([\s\S]*?)<\/title>/);
-      const summaryMatch = entry.match(/<summary>([\s\S]*?)<\/summary>/);
-      const publishedMatch = entry.match(/<published>(\d{4})/);
-      const idMatch = entry.match(/<id>([\s\S]*?)<\/id>/);
-      const doiMatch = entry.match(/<arxiv:doi>([\s\S]*?)<\/arxiv:doi>/);
-
-      const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : 'arXiv Research Paper';
-      const abstract = summaryMatch ? summaryMatch[1].replace(/\s+/g, ' ').trim() : 'arXiv Pre-print Manuscript';
-      const year = publishedMatch ? publishedMatch[1] : '2024';
-      const arxivId = idMatch ? idMatch[1].trim() : `arxiv-${i}`;
-      const doi = doiMatch ? doiMatch[1].trim() : '';
-
-      items.push({
-        id: `arxiv-${arxivId.split('/').pop() || i}`,
-        title,
-        abstract,
-        year,
-        authors: 'arXiv Contributors',
-        doi,
-        url: arxivId.startsWith('http') ? arxivId : `https://arxiv.org/abs/${arxivId}`,
-        source: 'arXiv' as const
-      });
-    }
-
-    return items;
-  } catch (error) {
-    logSciNotice('arXiv', error);
-    return [];
-  }
-}
-
-/**
- * 7. OpenReview API Fetcher
- */
-export async function fetchOpenReviewLiteratureRaw(query: string): Promise<LiteratureItem[]> {
-  try {
-    const url = `https://api2.openreview.net/notes?content.title=${encodeURIComponent(query)}&limit=4`;
-    const res = await fetch(url, { 
-      headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
-    });
-    if (!res.ok) return [];
-
-    const data = await res.json();
-    const notes = data?.notes || [];
-
-    return notes.map((n: any) => {
-      const title = n.content?.title?.value || n.content?.title || 'OpenReview Technical Note';
-      const abstract = n.content?.abstract?.value || n.content?.abstract || 'OpenReview peer discussion on kinetics and biomechanics';
-      const year = n.cdate ? new Date(n.cdate).getFullYear().toString() : '2024';
-
-      return {
-        id: `openreview-${n.id || Math.random().toString(36).substring(2, 9)}`,
-        title,
-        abstract,
-        year,
-        authors: 'OpenReview Authors',
-        doi: '',
-        url: `https://openreview.net/forum?id=${n.id}`,
-        source: 'OpenReview' as const
-      };
-    });
-  } catch (error) {
-    logSciNotice('OpenReview', error);
-    return [];
-  }
-}
-
-/**
- * 8. DOAJ / BioMed Central (BMC) Open Access Fetcher
+ * 5. DOAJ / BioMed Central (BMC) Open Access Fetcher
  */
 export async function fetchBmcDoajLiteratureRaw(query: string): Promise<LiteratureItem[]> {
   try {
     const url = `https://doaj.org/api/search/articles/${encodeURIComponent(query)}?pageSize=5`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
+      signal: AbortSignal.timeout(8000)
     });
     if (!res.ok) return [];
 
@@ -480,14 +349,14 @@ export async function fetchBmcDoajLiteratureRaw(query: string): Promise<Literatu
 }
 
 /**
- * 9. ClinicalTrials.gov v2 API Fetcher
+ * 6. ClinicalTrials.gov v2 API Fetcher
  */
 export async function fetchClinicalTrialsRaw(query: string): Promise<LiteratureItem[]> {
   try {
     const url = `https://clinicaltrials.gov/api/v2/studies?query.term=${encodeURIComponent(query)}&pageSize=5`;
     const res = await fetch(url, { 
       headers: { 'User-Agent': 'STRIDES-Engine/1.0' },
-      signal: AbortSignal.timeout(1500)
+      signal: AbortSignal.timeout(8000)
     });
     if (!res.ok) return [];
 
@@ -524,7 +393,7 @@ export async function fetchClinicalTrialsRaw(query: string): Promise<LiteratureI
 
 
 /**
- * Executes all 10 scientific literature fetchers in parallel with failure isolation.
+ * Executes all 6 scientific literature fetchers in parallel with failure isolation.
  * A failure in any single API never crashes the pipeline or zeroes out evidence context.
  */
 
@@ -555,12 +424,9 @@ export async function fetchAllScientificLiteratureRaw(query: string): Promise<Li
     try {
       const fetchers = [
         fetchPubMedLiteratureRaw(query),
-        fetchOpenAlexLiteratureRaw(query),
         fetchEuropePMCLiteratureRaw(query),
+        fetchOpenAlexLiteratureRaw(query),
         fetchCrossrefLiteratureRaw(query),
-        fetchCoreLiteratureRaw(query),
-        fetchArxivLiteratureRaw(query),
-        fetchOpenReviewLiteratureRaw(query),
         fetchBmcDoajLiteratureRaw(query),
         fetchClinicalTrialsRaw(query)
       ];
@@ -622,7 +488,7 @@ const EVIDENCE_HIERARCHY_KEYWORDS = [
 
 /**
  * Weighs and scores literature based on Pareto 80/20 high-yield drivers and unified coaching profiles.
- * Fallback returns top 4-6 tagged as "[Below-Threshold, Best Available]" if none clear 15.
+ * Returns all papers with score >= 15 (up to 20 max). If fewer than 3 pass, returns top 3 regardless of score.
  */
 export function weighScientificLiterature(
   articles: LiteratureItem[], 
@@ -694,12 +560,15 @@ export function weighScientificLiterature(
 
   const highYield = scored.filter(a => (a.score || 0) >= 15);
   
-  if (highYield.length === 0) {
-    // Soft Fallback: Never send empty context when candidates exist
-    return scored.slice(0, 5).map(a => ({ ...a, belowThreshold: true }));
+  if (highYield.length < 3) {
+    // Fallback: return top 3 regardless of score so evidence context is preserved
+    return scored.slice(0, 3).map(a => ({
+      ...a,
+      belowThreshold: (a.score || 0) < 15
+    }));
   }
   
-  return highYield.slice(0, 6).map(a => ({ ...a, belowThreshold: false }));
+  return highYield.slice(0, 20).map(a => ({ ...a, belowThreshold: false }));
 }
 
 /**

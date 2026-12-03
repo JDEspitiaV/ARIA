@@ -8,7 +8,8 @@ import {
   DetailedInjuryReport,
   PowerRecord,
   PersonalBestDetail,
-  FemaleHealthProfile
+  FemaleHealthProfile,
+  getTargetEventNames
 } from '../types';
 import { updateAthleteProfile } from '../lib/firebase';
 import { 
@@ -63,11 +64,10 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
   // Step 1: Role & Disciplines
   const [role, setRole] = useState<'ATHLETE' | 'COACH'>((athlete.role as any) || 'ATHLETE');
   const [sex, setSex] = useState<'MALE' | 'FEMALE'>((athlete.anthropometrics?.sex as any) || 'MALE');
-  const [selectedDisciplines, setSelectedDisciplines] = useState<TrackDiscipline[]>(
-    (athlete.targetEvents as TrackDiscipline[])?.length > 0 
-      ? (athlete.targetEvents as TrackDiscipline[]) 
-      : ['100m', '200m']
-  );
+  const [selectedDisciplines, setSelectedDisciplines] = useState<TrackDiscipline[]>(() => {
+    const existing = getTargetEventNames(athlete.targetEvents) as TrackDiscipline[];
+    return existing.length > 0 ? existing.slice(0, 3) : ['100m', '200m'];
+  });
 
   // Step 2: Biometrics
   const [heightCm, setHeightCm] = useState<number>(athlete.anthropometrics?.heightCm || 180);
@@ -150,6 +150,10 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
       if (selectedDisciplines.length === 1) return; // Keep at least one
       setSelectedDisciplines(selectedDisciplines.filter(d => d !== disc));
     } else {
+      if (selectedDisciplines.length >= 3) {
+        alert('You can select up to 3 priority events.');
+        return;
+      }
       setSelectedDisciplines([...selectedDisciplines, disc]);
     }
   };
@@ -256,7 +260,7 @@ export const UnsubscribedOnboardingModal: React.FC<Props> = ({
       : {
           // FULL FLOW: Updates all stepped modules (femaleHealth strictly opt-in)
           role,
-          targetEvents: selectedDisciplines,
+          targetEvents: selectedDisciplines.slice(0, 3).map((ev, idx) => ({ event: ev, priority: idx + 1 })),
           onboardingComplete: true,
           injuryHistoryReviewed: true,
           anthropometrics: {

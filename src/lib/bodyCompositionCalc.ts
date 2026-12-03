@@ -143,7 +143,20 @@ export function formatBodyComposition(
       lines.push(`- Masa ósea (manual): ${bodyComposition.boneMassKg} kg`);
     }
     if (typeof bodyComposition.muscleMassKg === 'number') {
-      lines.push(`- Masa muscular (manual): ${bodyComposition.muscleMassKg} kg`);
+      const pct =
+        typeof bodyComposition.muscleMassPercent === 'number'
+          ? ` (${bodyComposition.muscleMassPercent}%)`
+          : '';
+      lines.push(`- Masa muscular (manual): ${bodyComposition.muscleMassKg} kg${pct}`);
+    }
+    if (typeof bodyComposition.waterKg === 'number') {
+      lines.push(`- Agua corporal total: ${bodyComposition.waterKg} kg`);
+    }
+    if (typeof bodyComposition.waterPercent === 'number') {
+      lines.push(`- Porcentaje de agua: ${bodyComposition.waterPercent}%`);
+    }
+    if (bodyComposition.measurementMethod) {
+      lines.push(`- Método de composición: ${bodyComposition.measurementMethod.toUpperCase()}`);
     }
     if (typeof bodyComposition.vo2maxMlKgMin === 'number') {
       lines.push(`- VO2max (manual): ${bodyComposition.vo2maxMlKgMin} ml/kg/min`);

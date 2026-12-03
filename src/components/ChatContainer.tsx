@@ -26,8 +26,11 @@ import {
   OnboardingGateDecision,
   AthletePeriodizationPlan,
   CompetitionCalendar,
-  InferredTrainingContext
+  InferredTrainingContext,
+  getTargetEventNames,
+  getPrimaryTargetEvent
 } from '../types';
+import { normalizeTargetEvents } from '../lib/normalizeProfile';
 import { ChatMessageItem } from './ChatMessageItem';
 import { 
   getAthleteProfile,
@@ -127,6 +130,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
 }) => {
   const [inputMessage, setInputMessage] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [attachedDriveFiles, setAttachedDriveFiles] = useState<AttachedFile[]>([]);
   const [isOpeningPicker, setIsOpeningPicker] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -158,6 +162,18 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const simulatedTimerRef = useRef<any>(null);
+  const [isSpeechSupported, setIsSpeechSupported] = useState(false);
+
+  useEffect(() => {
+    try {
+      const hasSpeech =
+        typeof window !== 'undefined' &&
+        Boolean((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+      setIsSpeechSupported(hasSpeech);
+    } catch {
+      setIsSpeechSupported(false);
+    }
+  }, []);
 
   // Stop audio analyzer and cleanup microphone tracks
   const stopAudioVisualizer = () => {
@@ -216,14 +232,16 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   const startAudioVisualizer = async () => {
     stopAudioVisualizer();
     try {
-      if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      if (typeof window === 'undefined' || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         startSimulatedVisualizer();
         return;
       }
 
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!isListeningRef.current) {
-        stream.getTracks().forEach((track) => track.stop());
+        try {
+          stream.getTracks().forEach((track) => track.stop());
+        } catch {}
         return;
       }
       mediaStreamRef.current = stream;
@@ -315,18 +333,18 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   // Start speech recognition
   const startListening = () => {
     setSpeechError(null);
-    const SpeechRecognition =
-      (typeof window !== 'undefined' &&
-        ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition)) ||
-      null;
-
-    if (!SpeechRecognition) {
-      setSpeechError('Web Speech API no está soportada en este navegador.');
-      setTimeout(() => setSpeechError(null), 4000);
-      return;
-    }
-
     try {
+      const SpeechRecognition =
+        (typeof window !== 'undefined' &&
+          ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition)) ||
+        null;
+
+      if (!SpeechRecognition) {
+        setSpeechError('Web Speech API no está soportada en este navegador.');
+        setTimeout(() => setSpeechError(null), 4000);
+        return;
+      }
+
       if (recognitionRef.current) {
         try { recognitionRef.current.abort(); } catch {}
       }
@@ -440,19 +458,6 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
     };
   }, [isLoading]);
 
-  useEffect(() => {
-    if (activeThreadId) {
-      setIsPreloading(true);
-      authFetch('/api/context/preload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ athleteProfile: athlete, activeThreadId })
-      }).finally(() => {
-        setIsPreloading(false);
-      });
-    }
-  }, [activeThreadId, athlete?.id]);
-
   // Auto scroll
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ 
@@ -514,8 +519,9 @@ To configure your ARIA integral tactical programming, complete your initial setu
 
     } else {
       // mode 'none' (hasCoreData && hasInjuryHistory both true)
-      const targetSummary = athlete.targetEvents && athlete.targetEvents.length > 0
-        ? athlete.targetEvents.join(' / ')
+      const eventNames = getTargetEventNames(athlete.targetEvents);
+      const targetSummary = eventNames.length > 0
+        ? eventNames.join(' / ')
         : 'Track & Field';
 
       const content = `### STRIDES HIGH-PERFORMANCE SYSTEM
@@ -555,31 +561,42 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
     handleSendMessage(prompt);
   }, [athlete.id, setAthlete, handleSendMessage]);
 
-  // Handle Multi-file selection & Drag-and-Drop (Max 10 files, 15MB per file, 50MB combined limit)
+  // Handle Multi-file selection & Drag-and-Drop (Max 10 files, 15MB non-video / 20MB video, 50MB combined limit)
   const processSelectedFiles = (selectedList: File[]) => {
     const MAX_FILE_COUNT = 10;
     const MAX_SINGLE_FILE_SIZE = 15 * 1024 * 1024; // 15MB
+    const MAX_VIDEO_FILE_SIZE = 20 * 1024 * 1024; // 20MB
     const MAX_COMBINED_SIZE = 50 * 1024 * 1024; // 50MB
-    
+
+    setFileError(null);
+
     if (attachedFiles.length + selectedList.length > MAX_FILE_COUNT) {
-      alert(`Puedes subir un máximo de ${MAX_FILE_COUNT} archivos por mensaje.`);
+      setFileError(`Puedes subir un máximo de ${MAX_FILE_COUNT} archivos por mensaje.`);
       return;
     }
 
     const currentTotalSize = attachedFiles.reduce((acc, f) => acc + f.size, 0);
     let newBatchSize = 0;
     const validFiles: File[] = [];
+    const errors: string[] = [];
 
     for (const f of selectedList) {
-      if (f.size > MAX_SINGLE_FILE_SIZE) {
-        alert(`El archivo "${f.name}" excede el límite individual de 15MB.`);
+      const isVideo = f.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(f.name);
+      if (isVideo && f.size > MAX_VIDEO_FILE_SIZE) {
+        errors.push(`El video "${f.name}" supera el límite de 20MB. Por favor súbelo a Google Drive y adjunta el enlace usando el botón de Google Drive.`);
+      } else if (!isVideo && f.size > MAX_SINGLE_FILE_SIZE) {
+        errors.push(`El archivo "${f.name}" excede el límite individual de 15MB.`);
       } else if (currentTotalSize + newBatchSize + f.size > MAX_COMBINED_SIZE) {
-        alert(`El tamaño total de adjuntos excede el límite combinado de 50MB.`);
+        errors.push(`El tamaño total de adjuntos excede el límite combinado de 50MB.`);
         break;
       } else {
         validFiles.push(f);
         newBatchSize += f.size;
       }
+    }
+
+    if (errors.length > 0) {
+      setFileError(errors[0]);
     }
 
     if (validFiles.length > 0) {
@@ -1017,7 +1034,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         }
         if (args.activeInjuries) updates.activeInjuries = args.activeInjuries;
         if (args.kineticDeficiencies) updates.kineticDeficiencies = args.kineticDeficiencies;
-        if (args.targetEvents) updates.targetEvents = args.targetEvents;
+        if (args.targetEvents) updates.targetEvents = normalizeTargetEvents(args.targetEvents).events;
         if (args.injuryReports) updates.injuryHistory = args.injuryReports;
         
         updates.onboardingComplete = true;
@@ -1222,7 +1239,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
 
   return (
     <div 
-      className="flex flex-col h-[calc(100vh-65px)] max-w-5xl mx-auto w-full px-2 sm:px-4 py-3 font-sans relative"
+      className="flex flex-col flex-1 min-h-0 md:h-[calc(100dvh-65px)] max-w-5xl mx-auto w-full px-2 sm:px-4 py-3 font-sans relative"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -1333,7 +1350,8 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         <span className="text-zinc-500 text-[10px] uppercase font-bold shrink-0">Tactical Prompts:</span>
         <button
           onClick={() => {
-            const prompt = `Calculate 7-day microcycle peaking taper for my target events (${athlete.targetEvents?.join(', ') || 'sprints'}), factoring in current kinetic strain.`;
+            const eventNames = getTargetEventNames(athlete.targetEvents);
+            const prompt = `Calculate 7-day microcycle peaking taper for my target events (${eventNames.join(', ') || 'sprints'}), factoring in current kinetic strain.`;
             setInputMessage(prompt);
             handleSendMessage(prompt);
           }}
@@ -1353,7 +1371,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         </button>
         <button
           onClick={() => {
-            const prompt = `Analyze biomechanical ground contact time and deceleration phase mechanics for ${athlete.targetEvents?.[0] || '100m'}.`;
+            const prompt = `Analyze biomechanical ground contact time and deceleration phase mechanics for ${getPrimaryTargetEvent(athlete.targetEvents) || '100m'}.`;
             setInputMessage(prompt);
             handleSendMessage(prompt);
           }}
@@ -1475,18 +1493,36 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         </div>
       )}
 
+      {/* File validation error banner */}
+      {fileError && (
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-rose-950/60 border border-rose-500/40 rounded-lg text-xs text-rose-200 mb-1.5 font-mono">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span className="text-[11px]">{fileError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFileError(null)}
+            className="text-rose-400 hover:text-rose-200 shrink-0"
+            title="Cerrar aviso"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Input Box Bar */}
       <div className="mt-1 relative flex items-center gap-2">
         <label 
           className="cursor-pointer p-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-emerald-400 transition-colors shrink-0 flex items-center justify-center"
-          title="Adjuntar archivo local (PDF, imagen, texto, etc.)"
+          title="Adjuntar archivo local (PDF, Word, Excel, HTML, RTF, imágenes, GIF, video)"
         >
           <Paperclip className="w-4 h-4" />
           <input
             type="file"
             multiple
             className="hidden"
-            accept="image/*,.pdf,.txt,.csv,.doc,.docx"
+            accept="image/*,.gif,.pdf,.txt,.csv,.doc,.docx,.rtf,.html,.htm,.xlsx,.xls,.mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
             onChange={handleFileSelection}
           />
         </label>
@@ -1503,27 +1539,29 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
             <path d="M2.75 18.75l2.77-4.75h11l-2.77 4.75H2.75z" fill="#34A853"/>
           </svg>
         </button>
-        <button
-          type="button"
-          onClick={toggleVoiceRecording}
-          disabled={isLoading || isUploading || isPreloading}
-          title={
-            isListening 
-              ? 'Detener grabación de voz (o esperar silencio)' 
-              : 'Dictar actualización verbal a ARIA con micrófono'
-          }
-          className={`cursor-pointer p-2.5 rounded-lg border transition-all shrink-0 flex items-center justify-center disabled:opacity-50 ${
-            isListening
-              ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 ring-2 ring-emerald-500/50 shadow-[0_0_14px_rgba(52,211,153,0.45)]'
-              : 'bg-zinc-800 hover:bg-zinc-700 border-transparent text-zinc-400 hover:text-emerald-400'
-          }`}
-        >
-          {isListening ? (
-            <MicOff className="w-4 h-4 text-emerald-300 animate-pulse" />
-          ) : (
-            <Mic className="w-4 h-4" />
-          )}
-        </button>
+        {isSpeechSupported && (
+          <button
+            type="button"
+            onClick={toggleVoiceRecording}
+            disabled={isLoading || isUploading || isPreloading}
+            title={
+              isListening 
+                ? 'Detener grabación de voz (o esperar silencio)' 
+                : 'Dictar actualización verbal a ARIA con micrófono'
+            }
+            className={`cursor-pointer p-2.5 rounded-lg border transition-all shrink-0 flex items-center justify-center disabled:opacity-50 ${
+              isListening
+                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 ring-2 ring-emerald-500/50 shadow-[0_0_14px_rgba(52,211,153,0.45)]'
+                : 'bg-zinc-800 hover:bg-zinc-700 border-transparent text-zinc-400 hover:text-emerald-400'
+            }`}
+          >
+            {isListening ? (
+              <MicOff className="w-4 h-4 text-emerald-300 animate-pulse" />
+            ) : (
+              <Mic className="w-4 h-4" />
+            )}
+          </button>
+        )}
         <div className={`relative flex-1 rounded-xl transition-all duration-300 ${
           isListening 
             ? 'ring-2 ring-emerald-400/90 shadow-[0_0_22px_rgba(52,211,153,0.4)]' 

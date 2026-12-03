@@ -24,6 +24,28 @@ service cloud.firestore {
         request.auth.uid in get(/databases/$(database)/documents/clubs/$(athlete.clubId)).data.staffIds;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidProbabilisticPB(pb) {
+      return pb is map &&
+        pb.keys().hasAll(['event', 'predicted', 'confidence']) &&
+        pb.keys().hasOnly(['event', 'predicted', 'confidence']) &&
+        pb.event is string && pb.event.size() > 0 && pb.event.size() <= 64 &&
+        pb.predicted is string && pb.predicted.size() > 0 && pb.predicted.size() <= 32 &&
+        pb.confidence is number && pb.confidence >= 0 && pb.confidence <= 100;
+    }
+
+    function isValidAriaStrategy(data) {
+      return data.keys().hasAll(['strategy', 'shortTermPB', 'longTermPB', 'cachedAt']) &&
+        data.keys().hasOnly(['strategy', 'shortTermPB', 'longTermPB', 'cachedAt']) &&
+        data.strategy is string && data.strategy.size() > 0 && data.strategy.size() <= 2000 &&
+        data.cachedAt is string && data.cachedAt.size() > 0 && data.cachedAt.size() <= 64 &&
+        isValidProbabilisticPB(data.shortTermPB) &&
+        isValidProbabilisticPB(data.longTermPB);
+    }
+
     // TODO(female-health-privacy): FemaleHealthProfile is currently stored as an optional field
     // on /users/{userId}. Because coaches can read /users/{userId} below, migrate femaleHealth into
     // /users/{userId}/private/femaleHealth in a dedicated migration pass where:
@@ -37,10 +59,10 @@ service cloud.firestore {
         request.resource.data.role == 'ATHLETE' &&
         (!('clubId' in request.resource.data) || request.resource.data.clubId == null);
         
-      // On update, allow if uid matches and role/clubId unchanged
+      // On update, allow if uid matches and role/clubId remain unchanged
       allow update: if isOwner(userId) && 
-        request.resource.data.role == resource.data.role && 
-        request.resource.data.clubId == resource.data.clubId;
+        request.resource.data.get('role', resource.data.get('role', 'ATHLETE')) == resource.data.get('role', 'ATHLETE') && 
+        request.resource.data.get('clubId', resource.data.get('clubId', null)) == resource.data.get('clubId', null);
 
       match /chatThreads/{threadId} {
         allow read, write: if isOwner(userId) || isClubStaffOf(userId);
@@ -48,11 +70,26 @@ service cloud.firestore {
           allow read, write: if isOwner(userId) || isClubStaffOf(userId);
         }
       }
+      match /messages/{messageId} {
+        allow read, write: if isOwner(userId);
+      }
       match /videoAnalyses/{analysisId} {
         allow read, write: if isOwner(userId) || isClubStaffOf(userId);
       }
       match /files/{fileId} {
         allow read, write: if isOwner(userId) || isClubStaffOf(userId);
+      }
+      match /ariaStrategy/{strategyId} {
+        allow get: if isValidId(strategyId) && (isOwner(userId) || isClubStaffOf(userId));
+        allow list: if isOwner(userId) || isClubStaffOf(userId);
+        allow create: if isValidId(strategyId) &&
+          (isOwner(userId) || isClubStaffOf(userId)) &&
+          isValidAriaStrategy(request.resource.data);
+        allow update: if isValidId(strategyId) &&
+          (isOwner(userId) || isClubStaffOf(userId)) &&
+          isValidAriaStrategy(request.resource.data) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['strategy', 'shortTermPB', 'longTermPB', 'cachedAt']);
+        allow delete: if isValidId(strategyId) && isOwner(userId);
       }
     }
 
