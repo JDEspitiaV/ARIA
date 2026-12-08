@@ -631,6 +631,18 @@ export default function App() {
           setAthlete={setAthlete}
           isOpen={showProfileModal}
           onClose={() => setShowProfileModal(false)}
+          onEditInjuries={() => {
+            setShowProfileModal(false);
+            handleResetInjuries();
+          }}
+          onOpenFemaleHealth={
+            athlete.anthropometrics?.sex === 'FEMALE'
+              ? () => {
+                  setShowProfileModal(false);
+                  setShowFemaleHealthModal(true);
+                }
+              : undefined
+          }
         />
       )}
 

@@ -10,7 +10,12 @@ import {
   CheckCircle2,
   AlertCircle,
   Activity,
-  Lock
+  Lock,
+  Stethoscope,
+  ChevronDown,
+  ChevronRight,
+  ShieldAlert,
+  HeartPulse
 } from 'lucide-react';
 import {
   ALL_DISCIPLINES,
@@ -32,9 +37,11 @@ interface AthleteProfileModalProps {
   setAthlete: React.Dispatch<React.SetStateAction<AthleteProfile>>;
   isOpen: boolean;
   onClose: () => void;
+  onEditInjuries?: () => void;
+  onOpenFemaleHealth?: () => void;
 }
 
-type ProfileTab = 'identidad' | 'composicion' | 'pbs';
+type ProfileTab = 'identidad' | 'composicion' | 'clinicos' | 'pbs';
 
 function buildInitialPbDetails(athlete: AthleteProfile): Record<string, PersonalBestDetail> {
   const merged: Record<string, PersonalBestDetail> = {};
@@ -100,12 +107,19 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   athlete,
   setAthlete,
   isOpen,
-  onClose
+  onClose,
+  onEditInjuries,
+  onOpenFemaleHealth
 }) => {
   const [activeTab, setActiveTab] = useState<ProfileTab>('identidad');
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const [openClinicalSections, setOpenClinicalSections] = useState({
+    exams: true,
+    injuries: true,
+    femaleHealth: true
+  });
 
   // Tab 1: Identidad state (Name, Immutable Sex, Birth Date, Prioritized Target Events P1-P3, Experience)
   const existingSex = athlete.anthropometrics?.sex ? String(athlete.anthropometrics.sex) : '';
@@ -494,6 +508,18 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('clinicos')}
+            className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 border transition-colors ${
+              activeTab === 'clinicos'
+                ? 'bg-emerald-500 text-zinc-950 border-emerald-400 font-bold'
+                : 'bg-zinc-950 text-zinc-300 border-zinc-800 hover:bg-zinc-800'
+            }`}
+          >
+            <Stethoscope className="w-3.5 h-3.5" />
+            <span>Clínicos</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('pbs')}
             className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 border transition-colors ${
               activeTab === 'pbs'
@@ -798,7 +824,255 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
             <BodyCompositionSection athlete={athlete} setAthlete={setAthlete} />
           )}
 
-          {/* TAB 3: PBs / PRs */}
+          {/* TAB 3: CLÍNICOS (Exámenes Clínicos, Lesiones y Deficiencias, Salud Femenina) */}
+          {activeTab === 'clinicos' && (
+            <div className="space-y-4">
+              {/* 1. Exámenes Clínicos (Read-only, exact verbatim values) */}
+              <div className="rounded-xl bg-zinc-950 border border-zinc-800 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenClinicalSections((prev) => ({ ...prev, exams: !prev.exams }))
+                  }
+                  className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-zinc-900/60 transition-colors"
+                >
+                  <div className="flex items-center gap-2">
+                    <Stethoscope className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                      Exámenes Clínicos ({athlete.clinicalHistory?.length || 0})
+                    </span>
+                  </div>
+                  {openClinicalSections.exams ? (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronRight className="w-4 h-4 text-zinc-400" />
+                  )}
+                </button>
+
+                {openClinicalSections.exams && (
+                  <div className="px-4 pb-4 pt-1 border-t border-zinc-800/80 space-y-2.5">
+                    {!athlete.clinicalHistory || athlete.clinicalHistory.length === 0 ? (
+                      <p className="text-zinc-500 py-2">
+                        No hay exámenes o condiciones clínicas registradas todavía.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {athlete.clinicalHistory.map((entry, idx) => (
+                          <div
+                            key={`${entry.condition}-${idx}`}
+                            className="p-3 rounded-lg bg-zinc-900/70 border border-zinc-800 space-y-1"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-zinc-100">{entry.condition}</span>
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-zinc-950 border border-zinc-700 text-cyan-300">
+                                {entry.status}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-3 text-[11px] text-zinc-400">
+                              {entry.diagnosedDate && <span>Fecha: {entry.diagnosedDate}</span>}
+                              {entry.reportedVia && <span>Fuente: {entry.reportedVia}</span>}
+                            </div>
+                            {entry.notes && (
+                              <p className="text-zinc-300 whitespace-pre-wrap">{entry.notes}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Lesiones y Deficiencias (Read-only + EDIT INJURIES button) */}
+              <div className="rounded-xl bg-zinc-950 border border-zinc-800 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenClinicalSections((prev) => ({ ...prev, injuries: !prev.injuries }))
+                  }
+                  className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-zinc-900/60 transition-colors"
+                >
+                  <div className="flex items-center gap-2">
+                    <ShieldAlert className="w-4 h-4 text-amber-400" />
+                    <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                      Lesiones y Deficiencias ({(athlete.injuryHistory?.length || 0) + (athlete.activeInjuries?.length || 0)})
+                    </span>
+                  </div>
+                  {openClinicalSections.injuries ? (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronRight className="w-4 h-4 text-zinc-400" />
+                  )}
+                </button>
+
+                {openClinicalSections.injuries && (
+                  <div className="px-4 pb-4 pt-2 border-t border-zinc-800/80 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-400">
+                        Registro histórico de lesiones activas, previas y deficiencias cinéticas.
+                      </span>
+                      {onEditInjuries && (
+                        <button
+                          type="button"
+                          onClick={onEditInjuries}
+                          className="px-3 py-1 rounded-lg bg-amber-950/60 hover:bg-amber-900/70 text-amber-300 border border-amber-500/40 font-bold text-[11px] shrink-0"
+                        >
+                          EDIT INJURIES
+                        </button>
+                      )}
+                    </div>
+
+                    {athlete.activeInjuries && athlete.activeInjuries.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] text-zinc-500 uppercase">Lesiones Activas</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {athlete.activeInjuries.map((inj, idx) => (
+                            <span
+                              key={`${inj}-${idx}`}
+                              className="px-2 py-0.5 rounded bg-red-950/60 border border-red-700/60 text-red-200 text-[11px]"
+                            >
+                              {inj}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {athlete.injuryHistory && athlete.injuryHistory.length > 0 ? (
+                      <div className="space-y-2">
+                        <div className="text-[10px] text-zinc-500 uppercase">Historial Detallado</div>
+                        {athlete.injuryHistory.map((item, idx) => (
+                          <div
+                            key={`${item.bodypart}-${item.date}-${idx}`}
+                            className="p-2.5 rounded-lg bg-zinc-900/70 border border-zinc-800 space-y-1"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-zinc-100">
+                                {item.bodypart} · {item.type}
+                              </span>
+                              <span className="text-[10px] text-zinc-300">
+                                {item.severity} · {item.status}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-zinc-400">Fecha: {item.date}</div>
+                            {item.notes && (
+                              <p className="text-zinc-300 whitespace-pre-wrap">{item.notes}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      (!athlete.activeInjuries || athlete.activeInjuries.length === 0) && (
+                        <p className="text-zinc-500">Sin lesiones registradas.</p>
+                      )
+                    )}
+
+                    <div className="space-y-1">
+                      <div className="text-[10px] text-zinc-500 uppercase">Deficiencias Cinéticas</div>
+                      {athlete.kineticDeficiencies && athlete.kineticDeficiencies.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {athlete.kineticDeficiencies.map((def, idx) => (
+                            <span
+                              key={`${def}-${idx}`}
+                              className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-cyan-300 text-[11px]"
+                            >
+                              {def}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-zinc-500">Sin deficiencias cinéticas registradas.</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Salud Femenina (Solo si sex === 'FEMALE' y femaleHealth.enabled) */}
+              {athlete.anthropometrics?.sex === 'FEMALE' && athlete.femaleHealth?.enabled && (
+                <div className="rounded-xl bg-zinc-950 border border-rose-500/30 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenClinicalSections((prev) => ({
+                        ...prev,
+                        femaleHealth: !prev.femaleHealth
+                      }))
+                    }
+                    className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-zinc-900/60 transition-colors"
+                  >
+                    <div className="flex items-center gap-2">
+                      <HeartPulse className="w-4 h-4 text-rose-400" />
+                      <span className="text-xs font-bold uppercase tracking-wider text-rose-400">
+                        Salud Femenina
+                      </span>
+                    </div>
+                    {openClinicalSections.femaleHealth ? (
+                      <ChevronDown className="w-4 h-4 text-zinc-400" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-zinc-400" />
+                    )}
+                  </button>
+
+                  {openClinicalSections.femaleHealth && (
+                    <div className="px-4 pb-4 pt-2 border-t border-zinc-800/80 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                        <div>
+                          <span className="text-zinc-500">Regularidad del ciclo: </span>
+                          <span className="text-zinc-200">
+                            {athlete.femaleHealth.cycleRegularity || 'No especificada'}
+                          </span>
+                        </div>
+                        {athlete.femaleHealth.averageCycleLengthDays !== undefined && (
+                          <div>
+                            <span className="text-zinc-500">Duración promedio: </span>
+                            <span className="text-zinc-200">
+                              {athlete.femaleHealth.averageCycleLengthDays} días
+                            </span>
+                          </div>
+                        )}
+                        {athlete.femaleHealth.lastPeriodStart && (
+                          <div>
+                            <span className="text-zinc-500">Último inicio: </span>
+                            <span className="text-zinc-200">{athlete.femaleHealth.lastPeriodStart}</span>
+                          </div>
+                        )}
+                        {athlete.femaleHealth.hormonalContraception && (
+                          <div>
+                            <span className="text-zinc-500">Anticoncepción: </span>
+                            <span className="text-zinc-200">
+                              {athlete.femaleHealth.hormonalContraception}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {athlete.femaleHealth.notes && (
+                        <p className="text-zinc-300 text-[11px] whitespace-pre-wrap">
+                          {athlete.femaleHealth.notes}
+                        </p>
+                      )}
+
+                      {onOpenFemaleHealth && (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={onOpenFemaleHealth}
+                            className="px-3.5 py-1.5 rounded-lg bg-rose-950/60 hover:bg-rose-900/70 border border-rose-500/40 text-rose-200 font-bold text-[11px] flex items-center gap-1.5"
+                          >
+                            <HeartPulse className="w-3.5 h-3.5" />
+                            <span>Abrir Salud Femenina</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: PBs / PRs */}
           {activeTab === 'pbs' && (
             <div className="space-y-5">
               {/* Track PBs Table */}

@@ -32,6 +32,7 @@ import {
 } from '../types';
 import { normalizeTargetEvents } from '../lib/normalizeProfile';
 import { ChatMessageItem } from './ChatMessageItem';
+import { AttachmentTabs } from './AttachmentTabs';
 import { 
   getAthleteProfile,
   updateAthleteProfile, 
@@ -132,6 +133,7 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
   const [fileError, setFileError] = useState<string | null>(null);
   const [attachedDriveFiles, setAttachedDriveFiles] = useState<AttachedFile[]>([]);
+  const [isAttachmentPanelOpen, setIsAttachmentPanelOpen] = useState(false);
   const [isOpeningPicker, setIsOpeningPicker] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -581,9 +583,9 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
     const errors: string[] = [];
 
     for (const f of selectedList) {
-      const isVideo = f.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(f.name);
+      const isVideo = f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(f.name);
       if (isVideo && f.size > MAX_VIDEO_FILE_SIZE) {
-        errors.push(`El video "${f.name}" supera el límite de 20MB. Por favor súbelo a Google Drive y adjunta el enlace usando el botón de Google Drive.`);
+        errors.push(`El video "${f.name}" supera el límite de 20MB. Por favor súbelo a Google Drive y adjunta el enlace usando la pestaña Enlaces (Google Drive).`);
       } else if (!isVideo && f.size > MAX_SINGLE_FILE_SIZE) {
         errors.push(`El archivo "${f.name}" excede el límite individual de 15MB.`);
       } else if (currentTotalSize + newBatchSize + f.size > MAX_COMBINED_SIZE) {
@@ -602,12 +604,6 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
     if (validFiles.length > 0) {
       setAttachedFiles(prev => [...prev, ...validFiles]);
     }
-  };
-
-  const handleFileSelection = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!e.target.files) return;
-    processSelectedFiles(Array.from(e.target.files));
-    e.target.value = ''; // Reset input to allow selecting same file again if desired
   };
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -638,6 +634,24 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
 
   const removeAttachedDriveFile = (index: number) => {
     setAttachedDriveFiles(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const handleAddDriveLink = (url: string, label?: string) => {
+    setFileError(null);
+    const cleanUrl = url.trim();
+    if (!cleanUrl) return;
+    const isDrive =
+      cleanUrl.includes('drive.google.com') ||
+      cleanUrl.includes('docs.google.com') ||
+      cleanUrl.includes('googleapis.com');
+    const newLink: AttachedFile = {
+      url: cleanUrl,
+      type: 'text/uri-list',
+      name: label?.trim() || cleanUrl,
+      isGoogleDrive: isDrive,
+      uploadedAt: new Date().toISOString()
+    };
+    setAttachedDriveFiles(prev => [...prev, newLink]);
   };
 
   const handleOpenGooglePicker = async () => {
@@ -818,6 +832,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         setInputMessage('');
         setAttachedFiles([]);
         setAttachedDriveFiles([]);
+        setIsAttachmentPanelOpen(false);
       }
 
       // Save user message to Firebase Firestore
@@ -1511,21 +1526,42 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         </div>
       )}
 
+      {/* Organized Multi-file Attachment Tabs Panel */}
+      {isAttachmentPanelOpen && (
+        <AttachmentTabs
+          files={attachedFiles}
+          driveFiles={attachedDriveFiles}
+          onAddFiles={processSelectedFiles}
+          onRemoveFile={removeAttachedFile}
+          onAddDriveLink={handleAddDriveLink}
+          onRemoveDriveFile={removeAttachedDriveFile}
+          onOpenGooglePicker={handleOpenGooglePicker}
+          isOpeningPicker={isOpeningPicker}
+          isDisabled={isLoading || isUploading || isPreloading}
+          onClose={() => setIsAttachmentPanelOpen(false)}
+        />
+      )}
+
       {/* Input Box Bar */}
       <div className="mt-1 relative flex items-center gap-2">
-        <label 
-          className="cursor-pointer p-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-emerald-400 transition-colors shrink-0 flex items-center justify-center"
-          title="Adjuntar archivo local (PDF, Word, Excel, HTML, RTF, imágenes, GIF, video)"
+        <button
+          type="button"
+          onClick={() => setIsAttachmentPanelOpen((prev) => !prev)}
+          disabled={isLoading || isUploading || isPreloading}
+          className={`relative cursor-pointer p-2.5 rounded-lg border transition-colors shrink-0 flex items-center justify-center disabled:opacity-50 ${
+            isAttachmentPanelOpen || attachedFiles.length + attachedDriveFiles.length > 0
+              ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-400'
+              : 'bg-zinc-800 hover:bg-zinc-700 border-transparent text-zinc-400 hover:text-emerald-400'
+          }`}
+          title="Adjuntar archivos (Documentos, Imágenes, Videos, Enlaces)"
         >
           <Paperclip className="w-4 h-4" />
-          <input
-            type="file"
-            multiple
-            className="hidden"
-            accept="image/*,.gif,.pdf,.txt,.csv,.doc,.docx,.rtf,.html,.htm,.xlsx,.xls,.mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
-            onChange={handleFileSelection}
-          />
-        </label>
+          {attachedFiles.length + attachedDriveFiles.length > 0 && (
+            <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-emerald-500 text-zinc-950 text-[9px] font-bold flex items-center justify-center">
+              {attachedFiles.length + attachedDriveFiles.length}
+            </span>
+          )}
+        </button>
         <button
           type="button"
           onClick={handleOpenGooglePicker}

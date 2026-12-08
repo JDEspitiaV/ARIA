@@ -1,11 +1,9 @@
 import express from "express";
-import cors from "cors";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
 import http from "http";
 import dotenv from "dotenv";
-import { createServer as createViteServer } from "vite";
 import { streamChat, generateJson, StreamResult } from "./src/services/llmProvider";
 import { GoogleGenAI } from "@google/genai";
 import * as XLSX from "xlsx";
@@ -259,7 +257,7 @@ REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
     }
   ];
 
-      // gemini-1.5-flash and gemini-2.0-flash are retired/unsupported; use gemini-4-hydrogen
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
       const timeoutMs = mimeType.startsWith('video/') ? 45000 : 15000;
       let timeoutId: NodeJS.Timeout | null = null;
       let abortListener: (() => void) | null = null;
@@ -273,7 +271,7 @@ REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
       try {
         const response: any = await Promise.race([
           ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: geminiModel,
             contents
           }),
           timeoutPromise
@@ -321,17 +319,22 @@ async function processRollingSummary(
     // Prepare text to summarize
     const textToSummarize = olderMessages.map((m: any) => {
       const r = m.role === 'assistant' || m.role === 'model' ? 'ARIA' : 'ATLETA';
-      const c = (typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')).slice(0, 400);
+      const c = (typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')).slice(0, 1000);
       return `${r}: ${c}`;
     }).join('\n');
 
-    const prompt = `Condense and update this running athletic coaching conversation summary into a dense, factual "Memory Block".
-Preserve all key athlete metrics, PRs, training phases, kinetic deficiencies, injury history, and coaching decisions discussed.
+    const prompt = `Condense and update this running athletic coaching conversation summary into a dense, factual "Memory Block" in Spanish.
+
+ABSOLUTE PRESERVATION RULES (MANDATORY — ZERO TOLERANCE FOR ALTERATION):
+1. NEVER round, approximate, convert, generalize, or alter ANY numeric value (e.g., never turn "10.45s" into "~10.5s" or "12 ng/mL" into "low").
+2. Copy ALL Personal Bests (PBs), Power Records (PRs), lab exams, ferritin/blood values, biometrics, body composition metrics, clinical measurements, injury dates, and training loads VERBATIM with their exact original units and decimals (e.g., "10.45s 100m", "ferritin 12 ng/mL", "1RM Back Squat 152.5 kg").
+3. If the summary approaches the length limit, compress narrative wording and filler ONLY — NEVER drop, merge, or approximate exact numbers or units.
+4. Keep the output strictly under 400 words.
 
 ${existingSummary ? `EXISTING ACCUMULATED SUMMARY:\n${existingSummary}\n\n` : ''}NEW OLDER MESSAGES TO INTEGRATE:
 ${textToSummarize}
 
-Produce a dense, structured Memory Block in Spanish capturing all critical context. Keep it under 200 words.`;
+Produce a dense, structured Memory Block in Spanish keeping every exact metric verbatim. Keep it under 400 words.`;
 
     let newSummary = existingSummary;
     const MAX_SUMMARY_RETRIES = 1;
@@ -347,7 +350,7 @@ Produce a dense, structured Memory Block in Spanish capturing all critical conte
 
       try {
         const summaryResult = await generateJson<{ summary?: string; text?: string }>({
-          system: "Eres un sintetizador experto de telemetría y memoria atlética para STRIDES. Genera un bloque denso de memoria en JSON con la propiedad 'summary'.",
+          system: "Eres un sintetizador experto de telemetría y memoria atlética para STRIDES. Genera un bloque denso de memoria en español dentro de JSON con la propiedad 'summary'. REGLA ABSOLUTA DE PRESERVACIÓN: está terminantemente prohibido redondear, aproximar o modificar cualquier valor numérico (PBs, PRs, exámenes clínicos, ferritina, biometría, composición corporal). Copia cada cifra y su unidad EXACTAMENTE de forma literal (ej. '10.45s', '12 ng/mL'). Si necesitas acortar texto, comprime únicamente la narrativa, jamás los números. Máximo 400 palabras.",
           user: prompt,
           signal: timeoutController.signal,
           timeoutMs: SUMMARY_TIMEOUT_MS
@@ -412,13 +415,16 @@ const SUPPORTED_DOCUMENT_MIMES = new Set([
   'text/html',
   'text/csv',
   'text/plain',
+  'text/markdown',
+  'application/json',
   'image/jpeg',
   'image/png',
   'image/webp',
   'image/gif',
   'video/mp4',
   'video/quicktime',
-  'video/webm'
+  'video/webm',
+  'video/x-m4v'
 ]);
 
 function resolveMimeType(fileName: string, detectedMime?: string): string {
@@ -431,6 +437,8 @@ function resolveMimeType(fileName: string, detectedMime?: string): string {
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
   if (lower.endsWith('.csv')) return 'text/csv';
   if (lower.endsWith('.txt')) return 'text/plain';
+  if (lower.endsWith('.md')) return 'text/markdown';
+  if (lower.endsWith('.json')) return 'application/json';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.webp')) return 'image/webp';
@@ -438,6 +446,7 @@ function resolveMimeType(fileName: string, detectedMime?: string): string {
   if (lower.endsWith('.mp4')) return 'video/mp4';
   if (lower.endsWith('.mov')) return 'video/quicktime';
   if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.m4v')) return 'video/x-m4v';
   return detectedMime || 'application/octet-stream';
 }
 
@@ -582,8 +591,14 @@ async function saveInferredTrainingContextBackend(athleteId: string, context: In
 
 const app = express();
 
-// Temporary AI Studio development CORS configuration allowing cross-origin STRIDES requests
-app.use(cors({ origin: '*' }));
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', req.headers.origin || '*');
+  res.header('Access-Control-Allow-Methods', 'GET,POST,OPTIONS,PUT,DELETE');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.header('Access-Control-Allow-Credentials', 'true');
+  if (req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
+});
 
 // Increase body size limit for base64 media & file payloads during upload/multimodal processing
 app.use(express.json({ limit: '50mb' }));
@@ -1162,56 +1177,107 @@ Synthesize and return ONLY the exact JSON object specified in your instructions.
       `[ARIA Athlete HUD] Calling generateJson | Athlete: ${athleteProfile.name || athleteProfile.id || "unknown"} | Analyses count: ${analysesList.length}`
     );
 
-    // 3. Call existing generateJson helper from llmProvider.ts
-    const llmResult = await generateJson<Partial<AthleteHudResponse>>({
-      system: ATHLETE_HUD_SYSTEM_PROMPT,
-      user: userPrompt,
-      timeoutMs: 30000
-    });
+    const firstEventRaw = Array.isArray(athleteProfile.targetEvents) ? athleteProfile.targetEvents[0] : null;
+    const primaryEvent =
+      typeof firstEventRaw === "string"
+        ? firstEventRaw.trim() || "Primary Event"
+        : typeof firstEventRaw?.event === "string"
+        ? firstEventRaw.event.trim() || "Primary Event"
+        : "Primary Event";
 
-    console.log("[ARIA Athlete HUD] Raw generateJson result:", JSON.stringify(llmResult, null, 2));
+    const phaseLabel =
+      typeof periodizationContext === "string"
+        ? periodizationContext.trim()
+        : typeof periodizationContext?.currentPhase === "string"
+        ? periodizationContext.currentPhase.trim()
+        : typeof periodizationContext?.phase === "string"
+        ? periodizationContext.phase.trim()
+        : "General preparatory baseline";
 
-    const isValidResponse =
-      llmResult &&
-      typeof llmResult.perfectStrategy === "string" &&
-      llmResult.perfectStrategy.trim().length > 0 &&
-      Array.isArray(llmResult.pbCeilingShortTerm) &&
-      Array.isArray(llmResult.pbCeilingLongTerm) &&
-      Array.isArray(llmResult.perfectWarmupCompetition) &&
-      Array.isArray(llmResult.perfectWarmupTraining);
-
-    if (!isValidResponse) {
-      console.error("[ARIA Athlete HUD] LLM returned malformed JSON schema:", llmResult?.text?.slice(0, 500));
-      const errBody = { error: "ARIA failed to synthesize a valid Athlete HUD payload." };
-      console.log("[ARIA Athlete HUD] Sending error response (500):", JSON.stringify(errBody));
-      return res.status(500).json(errBody);
-    }
-
-    const payload: AthleteHudResponse = {
-      perfectStrategy: llmResult.perfectStrategy!.trim(),
-      pbCeilingShortTerm: llmResult.pbCeilingShortTerm!.map((item: any) => ({
-        event: String(item?.event || "Primary Event"),
-        target: String(item?.target || ""),
-        timeframe: String(item?.timeframe || "Next 6 months")
-      })),
-      pbCeilingLongTerm: llmResult.pbCeilingLongTerm!.map((item: any) => ({
-        event: String(item?.event || "Primary Event"),
-        target: String(item?.target || ""),
-        biologicalCeiling: String(item?.biologicalCeiling || "Senior category limit")
-      })),
-      perfectWarmupCompetition: llmResult.perfectWarmupCompetition!
-        .map((step: any) => String(step || "").trim())
-        .filter(Boolean),
-      perfectWarmupTraining: llmResult.perfectWarmupTraining!
-        .map((step: any) => String(step || "").trim())
-        .filter(Boolean),
+    const fallbackPayload: AthleteHudResponse = {
+      perfectStrategy: `Prioritize progressive neuromuscular readiness, clean acceleration mechanics, and controlled load management for ${primaryEvent} (${phaseLabel}) while full AI synthesis reconnects.`,
+      pbCeilingShortTerm: [
+        {
+          event: primaryEvent,
+          target: "Baseline progression pending live telemetry",
+          timeframe: "Next 3-6 months"
+        }
+      ],
+      pbCeilingLongTerm: [
+        {
+          event: primaryEvent,
+          target: "Multi-year development ceiling pending full profile synthesis",
+          biologicalCeiling: "Senior category development"
+        }
+      ],
+      perfectWarmupCompetition: [
+        "10 min progressive aerobic pulse-raiser and tissue prep",
+        "Dynamic hip, ankle, and hamstring mobility sequence",
+        "Event-specific A-skips, switches, and posture wickets",
+        "2-3 progressive race-pace build-ups with full recovery"
+      ],
+      perfectWarmupTraining: [
+        `Based on current phase: ${phaseLabel} neuromuscular preparation`,
+        "10 min low-impact dynamic mobility and core bracing",
+        "Targeted elastic stiffness pogo hops and technical drills",
+        "Progressive sub-maximal acceleration runs into main session"
+      ],
       lastUpdated: nowIso
     };
 
-    // 4. Gemini Consensus Check (5s timeout; fallback to DeepSeek payload on failure/timeout)
+    // 3. Call existing generateJson helper from llmProvider.ts with graceful HTTP 200 fallback
+    let payload: AthleteHudResponse = fallbackPayload;
+    let usedFallback = false;
+
+    try {
+      const llmResult = await generateJson<Partial<AthleteHudResponse>>({
+        system: ATHLETE_HUD_SYSTEM_PROMPT,
+        user: userPrompt,
+        timeoutMs: 90000 // Increased for thinking model latency
+      });
+
+      const isValidResponse =
+        llmResult &&
+        typeof llmResult.perfectStrategy === "string" &&
+        llmResult.perfectStrategy.trim().length > 0 &&
+        Array.isArray(llmResult.pbCeilingShortTerm) &&
+        Array.isArray(llmResult.pbCeilingLongTerm) &&
+        Array.isArray(llmResult.perfectWarmupCompetition) &&
+        Array.isArray(llmResult.perfectWarmupTraining);
+
+      if (!isValidResponse) {
+        throw new Error("Invalid LLM schema");
+      }
+
+      payload = {
+        perfectStrategy: llmResult.perfectStrategy!.trim(),
+        pbCeilingShortTerm: llmResult.pbCeilingShortTerm!.map((item: any) => ({
+          event: String(item?.event || primaryEvent),
+          target: String(item?.target || ""),
+          timeframe: String(item?.timeframe || "Next 6 months")
+        })),
+        pbCeilingLongTerm: llmResult.pbCeilingLongTerm!.map((item: any) => ({
+          event: String(item?.event || primaryEvent),
+          target: String(item?.target || ""),
+          biologicalCeiling: String(item?.biologicalCeiling || "Senior category limit")
+        })),
+        perfectWarmupCompetition: llmResult.perfectWarmupCompetition!
+          .map((step: any) => String(step || "").trim())
+          .filter(Boolean),
+        perfectWarmupTraining: llmResult.perfectWarmupTraining!
+          .map((step: any) => String(step || "").trim())
+          .filter(Boolean),
+        lastUpdated: nowIso
+      };
+    } catch (llmErr: any) {
+      usedFallback = true;
+      console.warn("[ARIA Athlete HUD] LLM synthesis failed; serving deterministic fallback payload:", llmErr?.message || llmErr);
+    }
+
+    // 4. Gemini Consensus Check (20s timeout; fallback to primary payload on failure/timeout)
     let verifiedPayload: AthleteHudResponse = payload;
     const geminiApiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-    if (geminiApiKey) {
+    if (!usedFallback && geminiApiKey) {
       let consensusTimeoutId: NodeJS.Timeout | null = null;
       try {
         const ai = new GoogleGenAI({
@@ -1238,8 +1304,7 @@ GENERATED HUD JSON:
 ${JSON.stringify(payload, null, 2)}`;
 
         const consensusPromise = ai.models.generateContent({
-          // gemini-1.5-pro is retired/unsupported in @google/genai; use active gemini-4-hydrogen
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.5-flash', // Faster model for quick consensus
           contents: consensusPrompt,
           config: {
             responseMimeType: 'application/json'
@@ -1248,8 +1313,8 @@ ${JSON.stringify(payload, null, 2)}`;
 
         const timeoutPromise = new Promise<never>((_, reject) => {
           consensusTimeoutId = setTimeout(
-            () => reject(new Error('Gemini Consensus Check timeout (5s)')),
-            5000
+            () => reject(new Error('Gemini Consensus Check timeout (20s)')),
+            20000 // Increased from 5000
           );
         });
 
@@ -1304,8 +1369,10 @@ ${JSON.stringify(payload, null, 2)}`;
       } finally {
         if (consensusTimeoutId) clearTimeout(consensusTimeoutId);
       }
+    } else if (usedFallback) {
+      console.warn("[ARIA Athlete HUD] Skipping Gemini Consensus Check because fallback payload is active.");
     } else {
-      console.warn("[ARIA Athlete HUD] GEMINI_API_KEY missing; skipping Gemini Consensus Check and using DeepSeek payload.");
+      console.warn("[ARIA Athlete HUD] GEMINI_API_KEY missing; skipping Gemini Consensus Check and using primary payload.");
     }
 
     console.log("[ARIA Athlete HUD] Sending JSON response (200):", JSON.stringify(verifiedPayload, null, 2));
@@ -1529,7 +1596,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
       const fullKey = `science_cache_${normalizedFullQuery}`;
       const bucketKey = resolveScienceBucketKey(primaryEvent);
       const CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
-      const retrievalTimeoutMs = Number(process.env.EVIDENCE_RETRIEVAL_TIMEOUT_MS) || 6000;
+      const retrievalTimeoutMs = Number(process.env.EVIDENCE_RETRIEVAL_TIMEOUT_MS) || 12000;
 
       const cachedFull = memoryCache.get(fullKey);
       const fullIsFresh = Boolean(cachedFull && (Date.now() - cachedFull.timestamp < CACHE_TTL_MS));
@@ -1572,7 +1639,8 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
           }
         }).catch(() => {});
       } else {
-        // Cold path: race the 9-API fan-out against EVIDENCE_RETRIEVAL_TIMEOUT_MS (default 6000ms)
+        // Cold path: race the 6-API scientific fan-out + media against EVIDENCE_RETRIEVAL_TIMEOUT_MS (default 12000ms)
+        const evidenceStart = Date.now();
         let raceTimeoutId: NodeJS.Timeout | null = null;
         const timeoutPromise = new Promise<{ timeout: true }>((resolve) => {
           raceTimeoutId = setTimeout(() => resolve({ timeout: true as const }), retrievalTimeoutMs);
@@ -1626,6 +1694,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
 
           console.log(`[EvidencePipeline] Cold path: ${rawPapers.length} papers, ${filteredLiterature.length} passed gate.`);
         }
+        console.log(`[ARIA Evidence] raced in ${Date.now() - evidenceStart}ms | papers=${filteredLiterature.length} | media=${coachingMedia.length}`);
       }
     } catch (evErr) {
       console.warn("[EvidencePipeline] Non-fatal:", evErr);
@@ -1840,22 +1909,29 @@ ${activeGoalsLines}${recentAchievementsLine}`;
       ? `\nFEMALE HEALTH CONTEXT (opt-in):\n${femaleHealthFormatted}\n`
       : '';
 
-    const promptProfileSnapshot: Record<string, any> = { ...athleteProfile };
-    if (!isFemalePromptAllowed) {
-      delete promptProfileSnapshot.femaleHealth;
-    }
-    if (promptProfileSnapshot.coachMethodologyDoc) {
-      promptProfileSnapshot.coachMethodologyDoc = {
-        title: promptProfileSnapshot.coachMethodologyDoc.title,
-        unverifiedClaims: promptProfileSnapshot.coachMethodologyDoc.unverifiedClaims || []
-      };
-    }
-    if (Array.isArray(promptProfileSnapshot.videoAnalyses)) {
-      promptProfileSnapshot.videoAnalyses = promptProfileSnapshot.videoAnalyses.slice(-2).map((v: any) => ({
-        ...v,
-        kinematicMetrics: selectTopCriticalMetrics(Array.isArray(v?.kinematicMetrics) ? v.kinematicMetrics : [])
-      }));
-    }
+    // Build a minimal profile snapshot to send to the LLM (avoids 30k-character prompts)
+    const promptProfileSnapshot: Record<string, any> = {
+      id: athleteProfile.id,
+      name: athleteProfile.name,
+      role: athleteProfile.role,
+      targetEvents: athleteProfile.targetEvents,
+      sex: athleteProfile.anthropometrics?.sex,
+      ageCategory: athleteProfile.birthDate
+        ? (new Date().getFullYear() - new Date(athleteProfile.birthDate).getFullYear() >= 23 ? 'SENIOR' : 'U23/U20')
+        : 'UNKNOWN',
+      yearsOfExperience: athleteProfile.yearsOfExperience,
+      activeInjuries: (athleteProfile.activeInjuries || []).slice(0, 5),
+      personalBests: Object.fromEntries(Object.entries(athleteProfile.personalBests || {}).slice(0, 8)),
+      powerRecords: (athleteProfile.powerRecords || []).slice(0, 5).map((p: any) => ({ lift: p.liftName, kg: p.maxKg })),
+      activeGoals: (athleteProfile.goals || [])
+        .filter((g: any) => g.status === 'active')
+        .slice(0, 3)
+        .map((g: any) => ({ event: g.event, target: g.targetMark, by: g.targetDate })),
+      clinicalConditions: (athleteProfile.clinicalHistory || []).map((c: any) => c.condition).slice(0, 3),
+      bodyComposition: athleteProfile.bodyComposition
+        ? { bodyFatPct: athleteProfile.bodyComposition.bodyFatPercent, muscleKg: athleteProfile.bodyComposition.muscleMassKg }
+        : undefined,
+    };
 
     const staticContextBlob = `${temporalContextText}
 
@@ -1984,9 +2060,9 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
 
         // Format validation: verify supported document/image/video format
         const isSupported = SUPPORTED_DOCUMENT_MIMES.has(mime) || 
-                            Boolean(fileName.match(/\.(pdf|xlsx|xls|docx|rtf|html?|csv|txt|png|jpe?g|webp|gif|mp4|mov|webm)$/i));
+                            Boolean(fileName.match(/\.(pdf|xlsx|xls|docx|rtf|html?|csv|txt|md|json|png|jpe?g|webp|gif|mp4|mov|webm|m4v)$/i));
         if (!isSupported) {
-          extractedFilesText += `\n\n[Validación de Archivo]: "${fileName}" tiene un formato no compatible (${mime || 'desconocido'}). Solo se procesan documentos PDF (.pdf), Word (.docx), RTF (.rtf), HTML (.html), Excel (.xlsx, .xls), CSV (.csv), Texto (.txt), Imágenes (.png, .jpg, .webp, .gif) y Videos (.mp4, .mov, .webm).`;
+          extractedFilesText += `\n\n[Validación de Archivo]: "${fileName}" tiene un formato no compatible (${mime || 'desconocido'}). Solo se procesan documentos PDF (.pdf), Word (.docx), RTF (.rtf), HTML (.html), Excel (.xlsx, .xls), CSV (.csv), Texto (.txt, .md, .json), Imágenes (.png, .jpg, .webp, .gif) y Videos (.mp4, .mov, .webm, .m4v).`;
           parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'unsupported_format_skipped' });
           continue;
         }
@@ -2046,7 +2122,8 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
                   mime.startsWith('text/') ||
                   mime === 'text/csv' ||
                   mime === 'application/rtf' ||
-                  /\.(csv|txt|html?|rtf)$/i.test(fileName)
+                  mime === 'application/json' ||
+                  /\.(csv|txt|md|json|html?|rtf)$/i.test(fileName)
                 ) {
                   isText = true;
                   textContent = await fileRes.text();
@@ -2168,34 +2245,57 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
           mime === 'text/rtf' ||
           /\.(html?|rtf)$/i.test(fileName)
         ) {
-          const rawMarkup = textContent || (base64 ? Buffer.from(base64, 'base64').toString('utf-8') : '');
-          const isRtf = mime === 'application/rtf' || mime === 'text/rtf' || fileName.toLowerCase().endsWith('.rtf');
-          const strippedText = isRtf
-            ? rawMarkup
-                .replace(/\\'[0-9a-fA-F]{2}/g, ' ')
-                .replace(/\\[a-z]+-?\d*\s?/gi, ' ')
-                .replace(/[{}]/g, '')
-                .replace(/<[^>]*>/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim()
-            : rawMarkup
-                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-                .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-                .replace(/<[^>]*>/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
+          try {
+            const rawMarkup = textContent || (base64 ? Buffer.from(base64, 'base64').toString('utf-8') : '');
+            const isRtf = mime === 'application/rtf' || mime === 'text/rtf' || fileName.toLowerCase().endsWith('.rtf');
+            const decodeEntities = (input: string) =>
+              input
+                .replace(/&amp;/g, '&')
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'");
+            const strippedRaw = isRtf
+              ? rawMarkup
+                  .replace(/\\'[0-9a-fA-F]{2}/g, ' ')
+                  .replace(/\\[a-z]+-?\d*\s?/gi, ' ')
+                  .replace(/[{}]/g, '')
+                  .replace(/<[^>]*>/g, ' ')
+              : rawMarkup
+                  .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                  .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                  .replace(/<[^>]*>/g, ' ');
+            const strippedText = decodeEntities(strippedRaw).replace(/\s+/g, ' ').trim();
 
-          if (strippedText.length > 0) {
-            extractedFilesText += `\n\n[Attached ${isRtf ? 'RTF' : 'HTML'} Document: ${fileName}]\n${strippedText.slice(0, 30000)}`;
-            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: strippedText.length, format: isRtf ? 'rtf_regex_stripped' : 'html_regex_stripped' });
-          } else {
-            extractedFilesText += `\n\n[Attached ${isRtf ? 'RTF' : 'HTML'} Document: ${fileName} - Sin contenido textual extraíble]`;
-            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: isRtf ? 'rtf_empty' : 'html_empty' });
+            if (strippedText.length > 0) {
+              extractedFilesText += `\n\n[Attached ${isRtf ? 'RTF' : 'HTML'} Document: ${fileName}]\n${strippedText.slice(0, 30000)}`;
+              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: strippedText.length, format: isRtf ? 'rtf_regex_stripped' : 'html_regex_stripped' });
+            } else {
+              extractedFilesText += `\n\n[Attached ${isRtf ? 'RTF' : 'HTML'} Document: ${fileName} - Sin contenido textual extraíble]`;
+              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: isRtf ? 'rtf_empty' : 'html_empty' });
+            }
+          } catch (markupErr: any) {
+            console.warn(`[Markup Parser] Error parsing ${fileName}:`, markupErr);
+            extractedFilesText += `\n\n[Attached Document: ${fileName} - Markup parsing issue: ${markupErr?.message || 'error'}]`;
+            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'markup_error' });
           }
-        } else if (mime === 'text/csv' || mime === 'text/plain' || isText) {
-          const inlineText = textContent || (base64 ? Buffer.from(base64, 'base64').toString('utf-8') : '');
-          extractedFilesText += `\n\n[Attached Document: ${fileName}]\n\n${inlineText}`;
-          parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: inlineText.length, format: 'inline_text' });
+        } else if (
+          mime === 'text/csv' ||
+          mime === 'text/plain' ||
+          mime === 'text/markdown' ||
+          mime === 'application/json' ||
+          /\.(md|json|txt|csv)$/i.test(fileName) ||
+          isText
+        ) {
+          try {
+            const inlineText = textContent || (base64 ? Buffer.from(base64, 'base64').toString('utf-8') : '');
+            extractedFilesText += `\n\n[Attached Document: ${fileName}]\n\n${inlineText.slice(0, 30000)}`;
+            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: inlineText.length, format: 'inline_text' });
+          } catch (textErr: any) {
+            console.warn(`[Text Parser] Error parsing ${fileName}:`, textErr);
+            extractedFilesText += `\n\n[Attached Document: ${fileName} - Text parsing issue: ${textErr?.message || 'error'}]`;
+            parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: 0, format: 'text_error' });
+          }
         } else if (mime.startsWith('image/')) {
           hasMedicalExam = true;
           if (base64) {
@@ -2215,18 +2315,19 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
               parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: base64.length, format: 'image_inline_data' });
             }
           }
-        } else if (mime.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(fileName)) {
+        } else if (mime.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(fileName)) {
           const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
-          const approxBytesFromBase64 = base64 ? Math.floor((base64.length * 3) / 4) : 0;
-          const videoSizeBytes = typeof fileObj.size === 'number' && fileObj.size > 0 ? fileObj.size : approxBytesFromBase64;
+          const videoSizeBytes = base64
+            ? Buffer.byteLength(base64, 'base64')
+            : (typeof fileObj.size === 'number' && fileObj.size > 0 ? fileObj.size : 0);
 
           if (videoSizeBytes > MAX_VIDEO_BYTES) {
             const sizeMb = (videoSizeBytes / (1024 * 1024)).toFixed(1);
-            extractedFilesText += `\n\n[Validación de Video]: "${fileName}" (${sizeMb} MB) supera el límite de 20 MB para análisis directo inline. Por favor sube el video a Google Drive y adjunta el enlace usando el botón de Google Drive.`;
+            extractedFilesText += `\n\n[Validación de Video]: Video "${fileName}" (${sizeMb} MB) exceeds 20MB, use Google Drive link instead.`;
             parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: videoSizeBytes, format: 'video_exceeds_20mb' });
           } else if (base64) {
             try {
-              console.log(`[Multimodal Video] Processing video "${fileName}" (${mime}, ${(videoSizeBytes / (1024 * 1024)).toFixed(2)} MB) with Gemini 2.5 Flash...`);
+              console.log(`[Multimodal Video] Processing video "${fileName}" (${mime}, ${(videoSizeBytes / (1024 * 1024)).toFixed(2)} MB) with Gemini...`);
               const extractedVideoText = await extractDocumentWithGemini(fileName, mime, base64, requestAbortController.signal);
               if (extractedVideoText && extractedVideoText.trim().length > 0) {
                 extractedFilesText += `\n\n[VIDEO BIOMECÁNICO ADJUNTO ANALIZADO: "${fileName}"]\n${extractedVideoText}`;
@@ -3285,6 +3386,7 @@ async function startServer() {
   const enableHmr = process.env.ENABLE_HMR === 'true';
 
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       // HMR is off by default: behind the AI Studio / Cloud Run proxy the HMR websocket cannot open and
       // floods the console. Set ENABLE_HMR=true locally to use it; it then shares the app's HTTP server (no port 24678).
@@ -3346,7 +3448,7 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     }
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, "dist");
+    const distPath = path.resolve(__dirname);
     app.use(express.static(distPath));
     app.get("*", (req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
