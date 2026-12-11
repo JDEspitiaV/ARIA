@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import {
   User,
   Trophy,
@@ -30,7 +30,11 @@ import {
 import { updateAthleteProfile } from '../lib/firebase';
 import { calculateAgeFromBirthDate } from '../lib/normalizeProfile';
 import { formatPbMark } from '../lib/timeUtils';
-import { BodyCompositionSection } from './BodyCompositionSection';
+import { ErrorBoundary } from './ErrorBoundary';
+
+const BodyCompositionSection = lazy(() =>
+  import('./BodyCompositionSection').then((m) => ({ default: m.BodyCompositionSection }))
+);
 
 interface AthleteProfileModalProps {
   athlete: AthleteProfile;
@@ -821,7 +825,17 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
           {/* TAB 2: COMPOSICIÓN CORPORAL & MEDIDAS */}
           {activeTab === 'composicion' && (
-            <BodyCompositionSection athlete={athlete} setAthlete={setAthlete} />
+            <ErrorBoundary>
+              <Suspense
+                fallback={
+                  <div className="py-10 text-center text-xs font-mono text-zinc-400">
+                    Cargando sección de composición corporal...
+                  </div>
+                }
+              >
+                <BodyCompositionSection athlete={athlete} setAthlete={setAthlete} />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           {/* TAB 3: CLÍNICOS (Exámenes Clínicos, Lesiones y Deficiencias, Salud Femenina) */}

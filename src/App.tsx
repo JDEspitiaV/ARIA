@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import { 
   auth, 
@@ -31,7 +31,6 @@ import {
   OnboardingGateMode,
   AthletePeriodizationPlan,
   CompetitionCalendar,
-  PeriodizationContext,
   InferredTrainingContext,
   getPrimaryTargetEvent
 } from './types';
@@ -43,15 +42,33 @@ import {
 import { Header } from './components/Header';
 import { ChatContainer } from './components/ChatContainer';
 import { ChatThreadSidebar } from './components/ChatThreadSidebar';
-import { CoachMethodologyModal } from './components/CoachMethodologyModal';
-import { AuthModal } from './components/AuthModal';
-import { UnsubscribedOnboardingModal } from './components/UnsubscribedOnboardingModal';
-import { EventStandardsModal } from './components/EventStandardsModal';
-import { PeriodizationCalendarModal } from './components/PeriodizationCalendarModal';
-import { AthleteProfileModal } from './components/AthleteProfileModal';
-import { GoalsModal } from './components/GoalsModal';
-import { FemaleHealthModal } from './components/FemaleHealthModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { WifiOff, RefreshCw } from 'lucide-react';
+
+const CoachMethodologyModal = lazy(() =>
+  import('./components/CoachMethodologyModal').then((m) => ({ default: m.CoachMethodologyModal }))
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal').then((m) => ({ default: m.AuthModal }))
+);
+const UnsubscribedOnboardingModal = lazy(() =>
+  import('./components/UnsubscribedOnboardingModal').then((m) => ({ default: m.UnsubscribedOnboardingModal }))
+);
+const EventStandardsModal = lazy(() =>
+  import('./components/EventStandardsModal').then((m) => ({ default: m.EventStandardsModal }))
+);
+const PeriodizationCalendarModal = lazy(() =>
+  import('./components/PeriodizationCalendarModal').then((m) => ({ default: m.PeriodizationCalendarModal }))
+);
+const AthleteProfileModal = lazy(() =>
+  import('./components/AthleteProfileModal').then((m) => ({ default: m.AthleteProfileModal }))
+);
+const GoalsModal = lazy(() =>
+  import('./components/GoalsModal').then((m) => ({ default: m.GoalsModal }))
+);
+const FemaleHealthModal = lazy(() =>
+  import('./components/FemaleHealthModal').then((m) => ({ default: m.FemaleHealthModal }))
+);
 
 // Evaluates onboarding status based on explicit data completeness:
 // a. hasCoreData: heightCm > 0 && weightKg > 0 && inseamCm > 0 && targetEvents.length > 0 (Steps 1-3 baseline completed)
@@ -577,94 +594,100 @@ export default function App() {
   return (
     <div className="h-[100dvh] min-h-[100dvh] bg-zinc-950 text-zinc-100 flex flex-col overflow-hidden font-sans selection:bg-emerald-500 selection:text-zinc-950">
 
-      {/* Step 1: Authentication Gate (Only when unauthenticated after auth check completes) */}
-      {currentUser === null && authInitialized && showAuthModal && (
-        <AuthModal onAuthenticated={handleAuthenticated} />
-      )}
+      <ErrorBoundary>
+        <Suspense fallback={null}>
+          {/* Step 1: Authentication Gate (Only when unauthenticated after auth check completes) */}
+          {currentUser === null && authInitialized && showAuthModal && (
+            <AuthModal onAuthenticated={handleAuthenticated} />
+          )}
 
-      {/* Step 2: Stepped / Gated Onboarding Modal (Rendered when showOnboardingModal is active, including Edit Injuries flow) */}
-      {currentUser && !showAuthModal && showOnboardingModal && athlete && !isProfileLoading && (
-        <UnsubscribedOnboardingModal
-          athlete={athlete}
-          mode={onboardingMode === 'none' ? 'partial' : onboardingMode}
-          onOnboardingComplete={handleOnboardingComplete}
-          onClose={() => setShowOnboardingModal(false)}
-        />
-      )}
+          {/* Step 2: Stepped / Gated Onboarding Modal (Rendered when showOnboardingModal is active, including Edit Injuries flow) */}
+          {currentUser && !showAuthModal && showOnboardingModal && athlete && !isProfileLoading && (
+            <UnsubscribedOnboardingModal
+              athlete={athlete}
+              mode={onboardingMode === 'none' ? 'partial' : onboardingMode}
+              onOnboardingComplete={handleOnboardingComplete}
+              onClose={() => setShowOnboardingModal(false)}
+            />
+          )}
 
-      {/* Coach Methodology Modal (5-Year Rolling Literature Verification) */}
-      {showCoachModal && athlete && athlete.role === 'COACH' && (
-        <CoachMethodologyModal
-          athlete={athlete}
-          setAthlete={setAthlete}
-          isOpen={showCoachModal}
-          onClose={() => setShowCoachModal(false)}
-        />
-      )}
+          {/* Coach Methodology Modal (5-Year Rolling Literature Verification) */}
+          {showCoachModal && athlete && athlete.role === 'COACH' && (
+            <CoachMethodologyModal
+              athlete={athlete}
+              setAthlete={setAthlete}
+              isOpen={showCoachModal}
+              onClose={() => setShowCoachModal(false)}
+            />
+          )}
 
-      {/* Curated Event Reference Standards Modal */}
-      <EventStandardsModal
-        isOpen={showStandardsModal}
-        onClose={() => setShowStandardsModal(false)}
-      />
+          {/* Curated Event Reference Standards Modal */}
+          {showStandardsModal && (
+            <EventStandardsModal
+              isOpen={showStandardsModal}
+              onClose={() => setShowStandardsModal(false)}
+            />
+          )}
 
-      {/* Periodization & Competition Calendar Modal */}
-      {showPeriodizationModal && athlete && periodizationPlan && competitionCalendar && periodizationContext && (
-        <PeriodizationCalendarModal
-          isOpen={showPeriodizationModal}
-          onClose={() => setShowPeriodizationModal(false)}
-          athlete={athlete}
-          plan={periodizationPlan}
-          calendar={competitionCalendar}
-          context={periodizationContext}
-          inferredContext={inferredContext}
-          onSavePlanAndCalendar={handleSavePlanAndCalendar}
-          onJoinClub={handleJoinClub}
-          onLeaveClub={handleLeaveClub}
-        />
-      )}
+          {/* Periodization & Competition Calendar Modal */}
+          {showPeriodizationModal && athlete && periodizationPlan && competitionCalendar && periodizationContext && (
+            <PeriodizationCalendarModal
+              isOpen={showPeriodizationModal}
+              onClose={() => setShowPeriodizationModal(false)}
+              athlete={athlete}
+              plan={periodizationPlan}
+              calendar={competitionCalendar}
+              context={periodizationContext}
+              inferredContext={inferredContext}
+              onSavePlanAndCalendar={handleSavePlanAndCalendar}
+              onJoinClub={handleJoinClub}
+              onLeaveClub={handleLeaveClub}
+            />
+          )}
 
-      {/* Athlete Profile Modal */}
-      {showProfileModal && athlete && (
-        <AthleteProfileModal
-          athlete={athlete}
-          setAthlete={setAthlete}
-          isOpen={showProfileModal}
-          onClose={() => setShowProfileModal(false)}
-          onEditInjuries={() => {
-            setShowProfileModal(false);
-            handleResetInjuries();
-          }}
-          onOpenFemaleHealth={
-            athlete.anthropometrics?.sex === 'FEMALE'
-              ? () => {
-                  setShowProfileModal(false);
-                  setShowFemaleHealthModal(true);
-                }
-              : undefined
-          }
-        />
-      )}
+          {/* Athlete Profile Modal */}
+          {showProfileModal && athlete && (
+            <AthleteProfileModal
+              athlete={athlete}
+              setAthlete={setAthlete}
+              isOpen={showProfileModal}
+              onClose={() => setShowProfileModal(false)}
+              onEditInjuries={() => {
+                setShowProfileModal(false);
+                handleResetInjuries();
+              }}
+              onOpenFemaleHealth={
+                athlete.anthropometrics?.sex === 'FEMALE'
+                  ? () => {
+                      setShowProfileModal(false);
+                      setShowFemaleHealthModal(true);
+                    }
+                  : undefined
+              }
+            />
+          )}
 
-      {/* Goals Modal */}
-      {showGoalsModal && athlete && (
-        <GoalsModal
-          athlete={athlete}
-          setAthlete={setAthlete}
-          isOpen={showGoalsModal}
-          onClose={() => setShowGoalsModal(false)}
-        />
-      )}
+          {/* Goals Modal */}
+          {showGoalsModal && athlete && (
+            <GoalsModal
+              athlete={athlete}
+              setAthlete={setAthlete}
+              isOpen={showGoalsModal}
+              onClose={() => setShowGoalsModal(false)}
+            />
+          )}
 
-      {/* Female Health Modal (Strictly Sex-Gated to FEMALE) */}
-      {showFemaleHealthModal && athlete && athlete.anthropometrics?.sex === 'FEMALE' && (
-        <FemaleHealthModal
-          athlete={athlete}
-          setAthlete={setAthlete}
-          isOpen={showFemaleHealthModal}
-          onClose={() => setShowFemaleHealthModal(false)}
-        />
-      )}
+          {/* Female Health Modal (Strictly Sex-Gated to FEMALE) */}
+          {showFemaleHealthModal && athlete && athlete.anthropometrics?.sex === 'FEMALE' && (
+            <FemaleHealthModal
+              athlete={athlete}
+              setAthlete={setAthlete}
+              isOpen={showFemaleHealthModal}
+              onClose={() => setShowFemaleHealthModal(false)}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
 
       {/* Header Bar */}
       {athlete && !isProfileLoading && (
@@ -712,25 +735,27 @@ export default function App() {
 
         <main className="flex-1 min-h-0 flex flex-col min-w-0 bg-zinc-950">
           {athlete && !isProfileLoading ? (
-            <ChatContainer
-              athlete={athlete}
-              setAthlete={setAthlete}
-              messages={messages}
-              setMessages={setMessages}
-              activeThreadId={activeThreadId}
-              gateDecision={gateDecision}
-              periodizationPlan={periodizationPlan}
-              competitionCalendar={competitionCalendar}
-              inferredContext={inferredContext}
-              onInferredContextUpdated={(ctx) => setInferredContext(ctx)}
-              onPeriodizationPlanUpdated={(newPlan, newCal) => {
-                setPeriodizationPlan(newPlan);
-                setCompetitionCalendar(newCal);
-              }}
-              onResetInjuries={handleResetInjuries}
-              onThreadTitleUpdated={handleThreadTitleUpdated}
-              onRequireThread={handleRequireThread}
-            />
+            <ErrorBoundary>
+              <ChatContainer
+                athlete={athlete}
+                setAthlete={setAthlete}
+                messages={messages}
+                setMessages={setMessages}
+                activeThreadId={activeThreadId}
+                gateDecision={gateDecision}
+                periodizationPlan={periodizationPlan}
+                competitionCalendar={competitionCalendar}
+                inferredContext={inferredContext}
+                onInferredContextUpdated={(ctx) => setInferredContext(ctx)}
+                onPeriodizationPlanUpdated={(newPlan, newCal) => {
+                  setPeriodizationPlan(newPlan);
+                  setCompetitionCalendar(newCal);
+                }}
+                onResetInjuries={handleResetInjuries}
+                onThreadTitleUpdated={handleThreadTitleUpdated}
+                onRequireThread={handleRequireThread}
+              />
+            </ErrorBoundary>
           ) : !isProfileLoading && !showAuthModal ? (
             <div className="flex-1 flex flex-col items-center justify-center p-6 text-center text-zinc-400 font-mono text-sm">
               <p className="mb-4 text-zinc-300">Inicializando sesión de entrenamiento...</p>

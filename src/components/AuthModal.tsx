@@ -95,7 +95,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onAuthenticated }) => {
         <div className="mt-6 pt-4 border-t border-zinc-800/80 flex items-center justify-between text-xs text-zinc-500">
           <div className="flex items-center gap-1.5">
             <Globe className="w-4 h-4 text-emerald-500" />
-            <span>Domain: <code className="text-zinc-300 font-mono">{window.location.hostname}</code></span>
+            <span>Domain: <code className="text-zinc-300 font-mono">{typeof window !== 'undefined' ? window.location.hostname : ''}</code></span>
           </div>
           <span>v2.5</span>
         </div>

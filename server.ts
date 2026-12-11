@@ -298,11 +298,11 @@ async function processRollingSummary(
   historicalMessages: any[]
 ): Promise<{ accumulatedSummary: string; recentMessages: any[] }> {
   try {
-    const THRESHOLD = 10;
-    const RECENT_COUNT = 6;
+    const THRESHOLD = 8;
+    const RECENT_COUNT = 5;
 
     // If total historical turns is below threshold, no summarization needed yet
-    if (!historicalMessages || historicalMessages.length < (THRESHOLD - 1)) {
+    if (!historicalMessages || historicalMessages.length < THRESHOLD) {
       const existing = rollingSummaryStore.get(threadKey) || '';
       return {
         accumulatedSummary: existing,
@@ -382,10 +382,10 @@ Produce a dense, structured Memory Block in Spanish keeping every exact metric v
     // Fallback: If summarization failed after 2 attempts, just use the raw last 10 messages
     // instead of crashing or looping, keeping main chat flow completely uninterrupted
     if (!newSummary) {
-      console.warn(`[Rolling Summary] Summary not produced after ${MAX_SUMMARY_RETRIES} attempts. Falling back gracefully to raw last 10 messages without blocking main chat flow.`);
+      console.warn(`[Rolling Summary] Summary not produced after ${MAX_SUMMARY_RETRIES} attempts. Falling back gracefully to raw last 8 messages without blocking main chat flow.`);
       return {
         accumulatedSummary: '',
-        recentMessages: historicalMessages.slice(-10)
+        recentMessages: historicalMessages.slice(-8)
       };
     }
 
@@ -397,7 +397,7 @@ Produce a dense, structured Memory Block in Spanish keeping every exact metric v
     console.error(`[Rolling Summary] Unexpected error in rolling summary pipeline:`, pipelineErr);
     return {
       accumulatedSummary: rollingSummaryStore.get(threadKey) || '',
-      recentMessages: (historicalMessages || []).slice(-10)
+      recentMessages: (historicalMessages || []).slice(-8)
     };
   }
 }
@@ -1385,6 +1385,188 @@ ${JSON.stringify(payload, null, 2)}`;
   }
 });
 
+// ---------------------------------------------------------------------------
+// STRIDES POSTURE & BIOMECHANICAL DIAGNOSIS ENDPOINT (POST /api/aria/posture-diagnosis)
+// ---------------------------------------------------------------------------
+interface PostureDiagnosisResponse {
+  postureSummary: string;
+  contextualRisks: Array<{ risk: string; reason: string }>;
+  correctivePlan: string[];
+}
+
+const POSTURE_DIAGNOSIS_SYSTEM_PROMPT = `You are ARIA, an elite Sports Doctor and Biomechanic. You are blind to images, but you have received a detailed objective visual assessment from the STRIDES vision engine, along with the athlete's medical and training history.
+Correlate the STRIDES visual findings with the athlete's past injuries, current periodization, and target events.
+Return a JSON with EXACTLY this schema:
+{
+  "postureSummary": "string",
+  "contextualRisks": [{ "risk": "string", "reason": "string based on their history" }],
+  "correctivePlan": ["string"]
+}`;
+
+app.post('/api/aria/posture-diagnosis', authMiddleware, async (req: any, res) => {
+  const fallbackResponse: PostureDiagnosisResponse = {
+    postureSummary:
+      'Visual posture assessment received from STRIDES. Full contextual sports-medicine synthesis is temporarily unavailable; maintain neutral pelvic-spinal alignment and symmetrical loading until full correlation completes.',
+    contextualRisks: [
+      {
+        risk: 'Pending historical injury & periodization correlation',
+        reason:
+          'Automated diagnostic synthesis could not complete within the time budget; avoid maximal asymmetrical or eccentric overload until reviewed.'
+      }
+    ],
+    correctivePlan: [
+      'Prioritize bilateral pelvic-control and ankle-stiffness warm-up drills prior to high-intensity track or strength work.',
+      'Monitor any focal tightness near previously injured tissues and re-run STRIDES posture correlation on your next check-in.'
+    ]
+  };
+
+  try {
+    const uid = req.uid as string | undefined;
+    const bearerToken = req.bearerToken as string | undefined;
+    if (!uid) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const { athleteId, visualData, landmarks } = req.body || {};
+
+    if (athleteId !== undefined && (typeof athleteId !== 'string' || !athleteId.trim())) {
+      return res.status(400).json({ error: 'Invalid athleteId' });
+    }
+
+    const targetAthleteId =
+      typeof athleteId === 'string' && athleteId.trim() ? athleteId.trim() : uid;
+
+    if (targetAthleteId !== uid && !(await verifyAthleteAccess(uid, targetAthleteId))) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    if (typeof visualData !== 'string' || !visualData.trim()) {
+      return res.status(400).json({ error: 'Missing visual data from STRIDES' });
+    }
+
+    const safeLandmarks = Array.isArray(landmarks) ? landmarks.slice(0, 500) : [];
+    const serializedLandmarks =
+      safeLandmarks.length > 0 ? JSON.stringify(safeLandmarks).slice(0, 12000) : 'No 3D landmarks provided.';
+
+    // 1. Fetch athlete profile & periodization context safely
+    let athleteProfile: AthleteProfile | null = null;
+    let periodizationSummary = 'General preparatory baseline (no formal club periodization loaded).';
+
+    try {
+      const [{ profile }, planAndCal] = await Promise.all([
+        loadStrategyInputsForAthlete(targetAthleteId, bearerToken, req.body),
+        Promise.race([
+          Promise.all([
+            getAthletePeriodizationPlan(targetAthleteId),
+            getCompetitionCalendar(targetAthleteId)
+          ]),
+          new Promise<[null, null]>((resolve) => setTimeout(() => resolve([null, null]), 1500))
+        ])
+      ]);
+
+      athleteProfile = profile;
+      const [athletePlan, athleteCalendar] = planAndCal;
+
+      if (athletePlan && athleteCalendar) {
+        const periodCtx = calculatePeriodizationContext(athletePlan, athleteCalendar, new Date());
+        const formatted = formatPeriodizationPromptContext(periodCtx);
+        periodizationSummary = `${formatted.planPeriodizacionText}\n${formatted.calendarioCompetenciaText}`;
+      } else {
+        const inferred =
+          req.body?.inferredTrainingContext ||
+          athleteProfile?.inferredTrainingContext ||
+          inferredContextStore.get(targetAthleteId);
+        if (inferred) {
+          periodizationSummary = `Inferred Phase: ${inferred.currentPhase || 'GPP'} | Proximity: ${
+            inferred.proximityToCompetition || 'Unspecified'
+          } | Notes: ${inferred.notes || 'N/A'}`;
+        }
+      }
+    } catch (profileErr: any) {
+      console.warn(
+        `[ARIA Posture Diagnosis] Non-fatal profile fetch fallback for ${targetAthleteId}:`,
+        profileErr?.message || profileErr
+      );
+    }
+
+    const historyContext = {
+      targetEvents: athleteProfile?.targetEvents || [],
+      anthropometrics: athleteProfile?.anthropometrics || null,
+      injuryHistory: athleteProfile?.injuryHistory || [],
+      activeInjuries: athleteProfile?.activeInjuries || [],
+      kineticDeficiencies: athleteProfile?.kineticDeficiencies || [],
+      clinicalHistory: athleteProfile?.clinicalHistory || [],
+      geneticPredispositions: athleteProfile?.geneticPredispositions || []
+    };
+
+    // 2. Build prompt combining visualData + 3D landmarks + athlete history + periodization
+    const userPrompt = `STRIDES OBJECTIVE VISUAL FINDINGS:
+${visualData.trim().slice(0, 8000)}
+
+MEDIAPIPE 3D LANDMARK COORDINATES:
+${serializedLandmarks}
+
+ATHLETE MEDICAL, INJURY & EVENT HISTORY:
+${JSON.stringify(historyContext, null, 2)}
+
+CURRENT PERIODIZATION & TRAINING PHASE:
+${periodizationSummary}
+
+Synthesize the contextualized sports-medicine posture diagnosis and return ONLY the exact JSON schema.`;
+
+    console.log(
+      `[ARIA Posture Diagnosis] Running synthesis for athlete ${targetAthleteId} | visualData=${visualData.trim().length} chars | landmarks=${safeLandmarks.length}`
+    );
+
+    // 3. Use generateJson with 30s timeout and graceful HTTP 200 fallback
+    try {
+      const llmResult = await generateJson<Partial<PostureDiagnosisResponse>>({
+        system: POSTURE_DIAGNOSIS_SYSTEM_PROMPT,
+        user: userPrompt,
+        timeoutMs: 30000
+      });
+
+      const isValidResponse =
+        llmResult &&
+        typeof llmResult.postureSummary === 'string' &&
+        llmResult.postureSummary.trim().length > 0 &&
+        Array.isArray(llmResult.contextualRisks) &&
+        Array.isArray(llmResult.correctivePlan);
+
+      if (!isValidResponse) {
+        throw new Error('Invalid posture diagnosis LLM schema');
+      }
+
+      const payload: PostureDiagnosisResponse = {
+        postureSummary: llmResult.postureSummary!.trim(),
+        contextualRisks: llmResult.contextualRisks!
+          .map((item: any) => ({
+            risk: String(item?.risk || '').trim(),
+            reason: String(item?.reason || '').trim()
+          }))
+          .filter((item) => item.risk.length > 0 || item.reason.length > 0),
+        correctivePlan: llmResult.correctivePlan!
+          .map((step: any) => String(step || '').trim())
+          .filter(Boolean)
+      };
+
+      return res.json(payload);
+    } catch (llmErr: any) {
+      console.warn(
+        '[ARIA Posture Diagnosis] LLM synthesis failed; returning graceful 200 fallback:',
+        llmErr?.message || llmErr
+      );
+      return res.json(fallbackResponse);
+    }
+  } catch (err: any) {
+    console.warn(
+      '[ARIA Posture Diagnosis] Unexpected error; returning graceful 200 fallback:',
+      err?.message || err
+    );
+    return res.json(fallbackResponse);
+  }
+});
+
 app.post('/api/encrypt-batch', authMiddleware, async (req, res) => {
   const { plaintextMap } = req.body;
   if (!plaintextMap || typeof plaintextMap !== 'object' || Array.isArray(plaintextMap)) {
@@ -1769,10 +1951,11 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
     lastRetrievalHadEvidence = filteredLiterature.length > 0;
     const retrievalLatencyMs = Date.now() - retrievalStart;
 
-    // 2. Format verified peer-reviewed literature with numbered [REF-N] identifiers (abstracts truncated to 150 chars)
+    // 2. Format verified peer-reviewed literature with numbered [REF-N] identifiers (max 3 papers, abstracts truncated to 100 chars)
     const evidenceUrlSet = new Set<string>();
-    const verifiedLiteratureText = filteredLiterature.length > 0 
-      ? filteredLiterature.map((doc, idx) => {
+    const topLiterature = filteredLiterature.slice(0, 3);
+    const verifiedLiteratureText = topLiterature.length > 0 
+      ? topLiterature.map((doc, idx) => {
           const i = idx + 1;
           const doiUrl = doc.doi ? (doc.doi.startsWith('http') ? doc.doi : `https://doi.org/${doc.doi}`) : '';
           const resolvedUrl = doc.url || doiUrl || '';
@@ -1785,7 +1968,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
           const doiPart = doc.doi ? ` | DOI: ${doc.doi}` : '';
           const cleanAbstract = typeof doc.abstract === 'string' ? doc.abstract.replace(/\s+/g, ' ').trim() : '';
           const abstractPart = cleanAbstract
-            ? ` | Abstract: ${cleanAbstract.slice(0, 150)}${cleanAbstract.length > 150 ? '...' : ''}`
+            ? ` | Abstract: ${cleanAbstract.slice(0, 100)}${cleanAbstract.length > 100 ? '...' : ''}`
             : '';
           return `[REF-${i}] [${doc.source}] [Domain: ${domainTag}] ${doc.title} (${doc.year}) | URL: ${resolvedUrl || 'N/A'}${doiPart}${abstractPart}`;
         }).join("\n")
@@ -1975,7 +2158,7 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
 
     let accumulatedSummary = rollingSummaryStore.get(threadKey) || '';
     let recentMessages = historicalTurns;
-    if (historicalTurns.length >= 10) {
+    if (historicalTurns.length >= 8) {
       if (!accumulatedSummary) {
         // Cold cache: cap blocking at 6s
         try {
@@ -1986,14 +2169,14 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
             accumulatedSummary = result.accumulatedSummary;
             recentMessages = result.recentMessages;
           } else {
-            recentMessages = historicalTurns.slice(-10);
+            recentMessages = historicalTurns.slice(-8);
           }
         } catch {
-          recentMessages = historicalTurns.slice(-10);
+          recentMessages = historicalTurns.slice(-8);
         }
       } else {
         // Warm cache: use cached summary, refresh in background
-        recentMessages = historicalTurns.slice(-6);
+        recentMessages = historicalTurns.slice(-5);
         processRollingSummary(threadKey, historicalTurns).catch(() => {});
       }
     }
