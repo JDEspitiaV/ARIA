@@ -398,8 +398,28 @@ export async function fetchClinicalTrialsRaw(query: string): Promise<LiteratureI
  */
 
 const CACHE_TTL = 3 * 24 * 60 * 60 * 1000; // 3 days
+const MAX_SCIENCE_CACHE_ENTRIES = 100;
 export const memoryCache = new Map<string, { timestamp: number, data: LiteratureItem[] }>();
 const inFlightRequests = new Map<string, Promise<LiteratureItem[]>>();
+
+export function setScienceMemoryCache(key: string, data: LiteratureItem[]): void {
+  const now = Date.now();
+  if (memoryCache.has(key)) {
+    memoryCache.delete(key);
+  } else if (memoryCache.size >= MAX_SCIENCE_CACHE_ENTRIES) {
+    for (const [k, entry] of memoryCache.entries()) {
+      if (now - entry.timestamp >= CACHE_TTL) {
+        memoryCache.delete(k);
+      }
+    }
+    while (memoryCache.size >= MAX_SCIENCE_CACHE_ENTRIES) {
+      const oldestKey = memoryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      memoryCache.delete(oldestKey);
+    }
+  }
+  memoryCache.set(key, { timestamp: now, data });
+}
 
 export async function fetchAllScientificLiteratureRaw(query: string): Promise<LiteratureItem[]> {
   const cacheKey = `science_cache_${query.replace(/\s+/g, '_').toLowerCase()}`;
@@ -411,6 +431,7 @@ export async function fetchAllScientificLiteratureRaw(query: string): Promise<Li
         console.log('[SciencePipeline] Serving from memory cache for query:', query);
         return cached.data;
       }
+      memoryCache.delete(cacheKey);
     }
   } catch(e) {}
 
@@ -446,10 +467,7 @@ export async function fetchAllScientificLiteratureRaw(query: string): Promise<Li
       const topDeduplicated = deduplicated.slice(0, 30);
       
       try {
-        memoryCache.set(cacheKey, {
-          timestamp: Date.now(),
-          data: topDeduplicated
-        });
+        setScienceMemoryCache(cacheKey, topDeduplicated);
       } catch(e) {
         // Ignore cache write errors
       }
@@ -622,14 +640,14 @@ export async function warmScienceBucketCache(delayMs: number = 500): Promise<voi
       const merged = deduplicateLiterature([...existing, ...taggedPapers]);
 
       sessionCache.set(bucketKey, merged);
-      memoryCache.set(bucketKey, { timestamp: Date.now(), data: merged });
+      setScienceMemoryCache(bucketKey, merged);
 
       // Also cross-populate science_bucket_sprints when a longevity/skeletal query pertains to sprint/track
       if (bucketKey !== 'science_bucket_sprints' && /sprint|track|achilles|hamstring/i.test(q.query)) {
         const sprintExisting = sessionCache.getStale<LiteratureItem[]>('science_bucket_sprints') || [];
         const sprintMerged = deduplicateLiterature([...sprintExisting, ...taggedPapers]);
         sessionCache.set('science_bucket_sprints', sprintMerged);
-        memoryCache.set('science_bucket_sprints', { timestamp: Date.now(), data: sprintMerged });
+        setScienceMemoryCache('science_bucket_sprints', sprintMerged);
       }
 
       console.log(`[WarmCache] Bucket ${bucketKey} warmed with ${merged.length} papers`);

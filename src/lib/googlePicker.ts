@@ -37,24 +37,54 @@ export function ensureGooglePickerLoaded(): Promise<void> {
     return loadPromise;
   }
 
-  loadPromise = new Promise((resolve, reject) => {
+  loadPromise = new Promise<void>((resolve, reject) => {
     if (typeof window === 'undefined') {
+      loadPromise = null;
       return reject(new Error('Window environment required for Google Picker'));
     }
+
+    let settled = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      loadPromise = null;
+      reject(new Error('Google Picker script load timed out (possibly blocked by network/firewall)'));
+    }, 10000);
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      resolve();
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      loadPromise = null;
+      reject(err);
+    };
 
     const initPicker = () => {
       if (window.gapi) {
         window.gapi.load('picker', {
           callback: () => {
             isPickerLibraryLoaded = true;
-            resolve();
+            finishResolve();
           },
           onerror: () => {
-            reject(new Error('Failed to load Google Picker module via gapi.load'));
+            finishReject(new Error('Failed to load Google Picker module via gapi.load'));
           }
         });
       } else {
-        reject(new Error('gapi object not found after script load'));
+        finishReject(new Error('gapi object not found after script load'));
       }
     };
 
@@ -69,8 +99,12 @@ export function ensureGooglePickerLoaded(): Promise<void> {
       if (window.gapi) {
         initPicker();
       } else {
-        existingScript.addEventListener('load', initPicker);
-        existingScript.addEventListener('error', () => reject(new Error('Failed loading apis.google.com/js/api.js')));
+        existingScript.addEventListener('load', initPicker, { once: true });
+        existingScript.addEventListener(
+          'error',
+          () => finishReject(new Error('Failed loading apis.google.com/js/api.js')),
+          { once: true }
+        );
       }
       return;
     }
@@ -81,7 +115,7 @@ export function ensureGooglePickerLoaded(): Promise<void> {
     script.async = true;
     script.defer = true;
     script.onload = initPicker;
-    script.onerror = () => reject(new Error('Failed to load Google API script'));
+    script.onerror = () => finishReject(new Error('Failed to load Google API script'));
     document.head.appendChild(script);
   });
 

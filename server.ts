@@ -12,6 +12,7 @@ import {
   fetchAllScientificLiteratureRaw, 
   weighScientificLiterature,
   memoryCache,
+  setScienceMemoryCache,
   resolveScienceBucketKey,
   warmScienceBucketCache,
   LONGEVITY_SKELETAL_QUERIES,
@@ -165,7 +166,17 @@ async function recalcAndPersistGoals(
 }
 
 // Server-authoritative Inferred Training Context storage (bypassing client firestore rules)
+const MAX_INFERRED_CONTEXT_CACHE = 500;
 const inferredContextStore = new Map<string, InferredTrainingContext>();
+function setBoundedInferredContext(athleteId: string, ctx: InferredTrainingContext) {
+  if (inferredContextStore.has(athleteId)) {
+    inferredContextStore.delete(athleteId);
+  } else if (inferredContextStore.size >= MAX_INFERRED_CONTEXT_CACHE) {
+    const oldest = inferredContextStore.keys().next().value;
+    if (oldest !== undefined) inferredContextStore.delete(oldest);
+  }
+  inferredContextStore.set(athleteId, ctx);
+}
 const INFERRED_CONTEXT_FILE = path.resolve(process.cwd(), 'inferred_contexts.json');
 
 function loadPersistedInferredContexts() {
@@ -176,7 +187,7 @@ function loadPersistedInferredContexts() {
       if (data && typeof data === 'object') {
         for (const [key, val] of Object.entries(data)) {
           if (val && typeof val === 'object') {
-            inferredContextStore.set(key, val as InferredTrainingContext);
+            setBoundedInferredContext(key, val as InferredTrainingContext);
           }
         }
         console.log(`[Backend-Context] Loaded ${inferredContextStore.size} persisted inferred context(s) from disk.`);
@@ -191,7 +202,17 @@ function loadPersistedInferredContexts() {
 // ROLLING SUMMARY (COMPLETE CONTEXT) & MEMORY BLOCK PIPELINE
 // ---------------------------------------------------------------------------
 // In-memory Rolling Summary storage per active session/thread: Map<threadIdOrKey, string>
+const MAX_ROLLING_SUMMARY_CACHE = 200;
 const rollingSummaryStore = new Map<string, string>();
+function setBoundedRollingSummary(threadKey: string, summary: string) {
+  if (rollingSummaryStore.has(threadKey)) {
+    rollingSummaryStore.delete(threadKey);
+  } else if (rollingSummaryStore.size >= MAX_ROLLING_SUMMARY_CACHE) {
+    const oldest = rollingSummaryStore.keys().next().value;
+    if (oldest !== undefined) rollingSummaryStore.delete(oldest);
+  }
+  rollingSummaryStore.set(threadKey, summary);
+}
 
 /**
  * Analyzes multimodal documents (PDFs, biomechanical graphics, clinical reports, images)
@@ -359,7 +380,7 @@ Produce a dense, structured Memory Block in Spanish keeping every exact metric v
         const extracted = summaryResult.summary || summaryResult.text?.trim();
         if (extracted && extracted.length > 20) {
           newSummary = extracted;
-          rollingSummaryStore.set(threadKey, newSummary);
+          setBoundedRollingSummary(threadKey, newSummary);
           console.log(`[Rolling Summary] Successfully updated memory block for thread '${threadKey}' (${newSummary.length} chars, summarized ${olderMessages.length} messages)`);
           break;
         }
@@ -534,7 +555,7 @@ checkGcpMetadataAvailability().catch(() => {});
 
 async function saveInferredTrainingContextBackend(athleteId: string, context: InferredTrainingContext): Promise<void> {
   // Always update in-memory store and local disk persistence as primary source of truth (zero latency, survives restarts)
-  inferredContextStore.set(athleteId, context);
+  setBoundedInferredContext(athleteId, context);
   persistInferredContextsToDisk();
   console.log(`[Backend-Context] Inferred context saved in server memory & disk for athlete ${athleteId}: Phase ${context.currentPhase || 'GPP'}`);
 
@@ -648,8 +669,7 @@ app.post("/api/upload", async (req, res) => {
 
     const uploaded = await uploadToCloudinary(base64Data, fileName, fileType, authId);
     res.json({
-      ...uploaded,
-      base64Data
+      ...uploaded
     });
   } catch (err: any) {
     console.error("[API Upload] Cloudinary upload error, using local data URI fallback:", err);
@@ -1676,9 +1696,12 @@ app.post(["/api/chat", "/api/aria"], async (req, res) => {
     const heartbeatId = setInterval(() => {
       if (!res.writableEnded && !isAborted) {
         try { res.write(`: ping ${Date.now()}\n\n`); } catch {}
+      } else {
+        clearInterval(heartbeatId);
       }
     }, 10000);
     res.on('close', () => clearInterval(heartbeatId));
+    res.on('finish', () => clearInterval(heartbeatId));
 
     // Periodization Plan & Competition Calendar Real-Time Calculation
     const isClubAffiliated = Boolean(athleteProfile.clubId && typeof athleteProfile.clubId === 'string' && athleteProfile.clubId.trim().length > 0);
@@ -1797,7 +1820,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
           fetchCoachingMediaMethodology(`${primaryEvent} drill cueing`)
         ]).then(([bucketPapers]) => {
           if (bucketPapers && bucketPapers.length > 0) {
-            memoryCache.set(bucketKey, { timestamp: Date.now(), data: bucketPapers });
+            setScienceMemoryCache(bucketKey, bucketPapers);
             sessionCache.set(bucketKey, bucketPapers);
           }
         }).catch(() => {});
@@ -1813,9 +1836,8 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
           fetchCoachingMediaMethodology(`${primaryEvent} drill cueing`)
         ]).then(([freshPapers]) => {
           if (freshPapers && freshPapers.length > 0) {
-            const now = Date.now();
-            memoryCache.set(fullKey, { timestamp: now, data: freshPapers });
-            memoryCache.set(bucketKey, { timestamp: now, data: freshPapers });
+            setScienceMemoryCache(fullKey, freshPapers);
+            setScienceMemoryCache(bucketKey, freshPapers);
             sessionCache.set(fullKey, freshPapers);
             sessionCache.set(bucketKey, freshPapers);
           }
@@ -1853,9 +1875,8 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
 
           fetchEvidencePromise.then((r) => {
             if (!r.timeout && Array.isArray(r.scientificRaw) && r.scientificRaw.length > 0) {
-              const now = Date.now();
-              memoryCache.set(fullKey, { timestamp: now, data: r.scientificRaw });
-              memoryCache.set(bucketKey, { timestamp: now, data: r.scientificRaw });
+              setScienceMemoryCache(fullKey, r.scientificRaw);
+              setScienceMemoryCache(bucketKey, r.scientificRaw);
               sessionCache.set(fullKey, r.scientificRaw);
               sessionCache.set(bucketKey, r.scientificRaw);
               console.log(`[EvidencePipeline] Background warm done: ${r.scientificRaw.length} papers cached.`);
@@ -1867,9 +1888,8 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
           filteredLiterature = weighScientificLiterature(rawPapers);
 
           if (rawPapers.length > 0) {
-            const now = Date.now();
-            memoryCache.set(fullKey, { timestamp: now, data: rawPapers });
-            memoryCache.set(bucketKey, { timestamp: now, data: rawPapers });
+            setScienceMemoryCache(fullKey, rawPapers);
+            setScienceMemoryCache(bucketKey, rawPapers);
             sessionCache.set(fullKey, rawPapers);
             sessionCache.set(bucketKey, rawPapers);
           }
@@ -1902,7 +1922,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
             .then((batches) => {
               const combined = batches.flat();
               if (combined.length > 0) {
-                memoryCache.set(femaleCacheKey, { timestamp: Date.now(), data: combined });
+                setScienceMemoryCache(femaleCacheKey, combined);
                 sessionCache.set(femaleCacheKey, combined);
               }
             })
@@ -1925,7 +1945,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
               new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 3500))
             ]);
             if (femaleRaw.length > 0) {
-              memoryCache.set(femaleCacheKey, { timestamp: Date.now(), data: femaleRaw });
+              setScienceMemoryCache(femaleCacheKey, femaleRaw);
               sessionCache.set(femaleCacheKey, femaleRaw);
             }
           }

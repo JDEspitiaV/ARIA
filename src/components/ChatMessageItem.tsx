@@ -94,15 +94,29 @@ const ChatMessageItemInner: React.FC<ChatMessageItemProps> = ({
   isStreaming
 }) => {
   const [copied, setCopied] = useState(false);
+  const copyTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const isAssistant = message.role === 'assistant';
   const isSystem = message.role === 'system';
   const isUser = message.role === 'user';
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimeoutRef.current) {
+        clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopyMarkdown = async () => {
     try {
       await navigator.clipboard.writeText(message.content);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+      copyTimeoutRef.current = setTimeout(() => {
+        copyTimeoutRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch (err) {
       console.error('Failed to copy markdown:', err);
     }

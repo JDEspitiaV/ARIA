@@ -646,17 +646,32 @@ const PeriodizationCoachEditor: React.FC<PeriodizationCoachEditorProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
+  const saveSuccessTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
     setEditedPlan(plan);
     setEditedCalendar(calendar);
   }, [plan, calendar]);
+
+  useEffect(() => {
+    return () => {
+      if (saveSuccessTimerRef.current) {
+        clearTimeout(saveSuccessTimerRef.current);
+        saveSuccessTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleSave = async () => {
     try {
       setIsSaving(true);
       await onSavePlanAndCalendar(editedPlan, editedCalendar);
       setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 2500);
+      if (saveSuccessTimerRef.current) clearTimeout(saveSuccessTimerRef.current);
+      saveSuccessTimerRef.current = setTimeout(() => {
+        saveSuccessTimerRef.current = null;
+        setSaveSuccess(false);
+      }, 2500);
     } catch (err) {
       console.error('Failed to save periodization plan:', err);
     } finally {

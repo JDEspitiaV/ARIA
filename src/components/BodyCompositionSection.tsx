@@ -133,6 +133,7 @@ export const BodyCompositionSection: React.FC<BodyCompositionSectionProps> = ({
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const saveSuccessTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const nextAnthro = athlete.anthropometrics;
@@ -387,13 +388,26 @@ export const BodyCompositionSection: React.FC<BodyCompositionSectionProps> = ({
       }));
 
       setSaveSuccess('Antropometría base, composición y medidas guardadas de forma cifrada.');
-      setTimeout(() => setSaveSuccess(null), 3500);
+      if (saveSuccessTimerRef.current) clearTimeout(saveSuccessTimerRef.current);
+      saveSuccessTimerRef.current = setTimeout(() => {
+        saveSuccessTimerRef.current = null;
+        setSaveSuccess(null);
+      }, 3500);
     } catch (err: any) {
       setSaveError(err?.message || 'Error guardando composición corporal en Firestore.');
     } finally {
       setIsSaving(false);
     }
   };
+
+  React.useEffect(() => {
+    return () => {
+      if (saveSuccessTimerRef.current) {
+        clearTimeout(saveSuccessTimerRef.current);
+        saveSuccessTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const renderMeasurementCards = (entries: typeof eventMeasurements) => (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">

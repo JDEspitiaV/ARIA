@@ -146,6 +146,19 @@ export const ChatContainer: React.FC<ChatContainerProps> = ({
   messagesRef.current = messages;
   const handleSendMessageRef = useRef<typeof handleSendMessage>(null as any);
 
+  // Clean up any in-flight SSE request when ChatContainer unmounts
+  useEffect(() => {
+    return () => {
+      if (activeAbortControllerRef.current) {
+        try {
+          activeAbortControllerRef.current.abort(new Error('Component unmounted'));
+        } catch {}
+        activeAbortControllerRef.current = null;
+      }
+      isSendingRef.current = false;
+    };
+  }, []);
+
   // Timer for tracking active query duration (triggers non-blocking notice at >20s)
   useEffect(() => {
     let interval: any = null;
@@ -503,7 +516,6 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
               });
               return {
                 url: base64Data,
-                base64Data,
                 name: file.name,
                 type: file.type || 'application/octet-stream',
                 size: file.size,
@@ -599,12 +611,44 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         headers: { 'Content-Type': 'application/json' },
         signal: abortController.signal,
         body: JSON.stringify({
-          messages: newMessages.map(m => ({ 
-            role: m.role, 
-            content: m.content,
-            files: m.files,
-            ...(m.fileUrl && { fileUrl: m.fileUrl, fileType: m.fileType, fileName: m.fileName })
-          })),
+          messages: newMessages.map((m, idx) => {
+            const isLatestTurn = idx === newMessages.length - 1;
+            const sanitizedFiles = Array.isArray(m.files)
+              ? m.files.map((f) => {
+                  const isDataUri = typeof f.url === 'string' && f.url.startsWith('data:');
+                  if (isLatestTurn) {
+                    return {
+                      url: f.url,
+                      name: f.name,
+                      type: f.type,
+                      size: f.size,
+                      isGoogleDrive: f.isGoogleDrive,
+                      driveFileId: f.driveFileId,
+                      description: f.description
+                    };
+                  }
+                  // Older historical messages: strip multi-MB data URIs & base64Data to prevent RAM & payload bloat
+                  return {
+                    url: isDataUri ? '' : f.url,
+                    name: f.name,
+                    type: f.type,
+                    size: f.size,
+                    isGoogleDrive: f.isGoogleDrive,
+                    driveFileId: f.driveFileId
+                  };
+                })
+              : undefined;
+            const keepFileUrl =
+              m.fileUrl && (isLatestTurn || !m.fileUrl.startsWith('data:'))
+                ? m.fileUrl
+                : undefined;
+            return {
+              role: m.role,
+              content: m.content,
+              files: sanitizedFiles,
+              ...(keepFileUrl && { fileUrl: keepFileUrl, fileType: m.fileType, fileName: m.fileName })
+            };
+          }),
           athleteId: athlete.id,
           activeThreadId: currentThreadId || undefined,
           athleteProfile: profileToSend,

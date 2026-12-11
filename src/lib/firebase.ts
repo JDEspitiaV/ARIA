@@ -805,6 +805,7 @@ export async function uploadChatFile(uid: string, file: File): Promise<AttachedF
   try {
     const res = await authFetch('/api/upload', {
       method: 'POST',
+      timeoutMs: 30000,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         base64Data,
@@ -820,9 +821,11 @@ export async function uploadChatFile(uid: string, file: File): Promise<AttachedF
     }
 
     const data = await res.json();
+    const resolvedUrl: string = data.url || base64Data;
+    const isRemoteUrl = resolvedUrl.startsWith('http://') || resolvedUrl.startsWith('https://');
     return {
-      url: data.url || base64Data,
-      base64Data,
+      url: resolvedUrl,
+      ...(isRemoteUrl ? {} : { base64Data: undefined }),
       name: data.name || file.name,
       type: data.type || file.type,
       size: data.size || file.size,
@@ -833,7 +836,6 @@ export async function uploadChatFile(uid: string, file: File): Promise<AttachedF
     console.warn(`[uploadChatFile] Remote upload failed for "${file.name}", using local fallback:`, err);
     return {
       url: base64Data,
-      base64Data,
       name: file.name,
       type: file.type || 'application/octet-stream',
       size: file.size,

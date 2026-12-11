@@ -1,6 +1,7 @@
 import React from 'react';
 import { ShieldCheck, Database, AlertTriangle, CheckCircle2, LogOut, Zap, Menu, BookOpen, Calendar, User, Target, HeartPulse } from 'lucide-react';
 import { AthleteProfile, OnboardingGateDecision, PeriodizationContext } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 /**
  * ============================================================================
@@ -236,6 +237,9 @@ export const Header: React.FC<HeaderProps> = ({
               EDIT INJURIES
             </button>
           )}
+
+          {/* PWA Install Button */}
+          <PWAInstallButton />
 
           {/* Sign Out */}
           {onSignOut && (

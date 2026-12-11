@@ -103,7 +103,19 @@ export const ChatInputBar = memo(
       const analyserRef = useRef<AnalyserNode | null>(null);
       const animationFrameRef = useRef<number | null>(null);
       const simulatedTimerRef = useRef<any>(null);
+      const speechErrorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
       const [isSpeechSupported, setIsSpeechSupported] = useState(false);
+
+      const showTransientSpeechError = (msg: string, durationMs = 4000) => {
+        setSpeechError(msg);
+        if (speechErrorTimeoutRef.current) {
+          clearTimeout(speechErrorTimeoutRef.current);
+        }
+        speechErrorTimeoutRef.current = setTimeout(() => {
+          speechErrorTimeoutRef.current = null;
+          setSpeechError(null);
+        }, durationMs);
+      };
 
       useEffect(() => {
         try {
@@ -281,8 +293,7 @@ export const ChatInputBar = memo(
             null;
 
           if (!SpeechRecognition) {
-            setSpeechError('Web Speech API no está soportada en este navegador.');
-            setTimeout(() => setSpeechError(null), 4000);
+            showTransientSpeechError('Web Speech API no está soportada en este navegador.', 4000);
             return;
           }
 
@@ -345,16 +356,15 @@ export const ChatInputBar = memo(
               event.error === 'not-allowed' ||
               event.error === 'service-not-allowed'
             ) {
-              setSpeechError(
-                'Acceso al micrófono denegado. Permite el micrófono en tu navegador.'
+              showTransientSpeechError(
+                'Acceso al micrófono denegado. Permite el micrófono en tu navegador.',
+                5000
               );
-              setTimeout(() => setSpeechError(null), 5000);
               stopListening();
             } else if (event.error === 'no-speech') {
               // Athlete paused; normal lifecycle
             } else {
-              setSpeechError(`Aviso de voz: ${event.error}`);
-              setTimeout(() => setSpeechError(null), 4000);
+              showTransientSpeechError(`Aviso de voz: ${event.error}`, 4000);
             }
           };
 
@@ -367,8 +377,7 @@ export const ChatInputBar = memo(
           recognition.start();
         } catch (err: any) {
           console.error('[WebSpeech] Failed to start recognition:', err);
-          setSpeechError(err?.message || 'No se pudo activar el micrófono.');
-          setTimeout(() => setSpeechError(null), 4000);
+          showTransientSpeechError(err?.message || 'No se pudo activar el micrófono.', 4000);
           setIsListening(false);
           isListeningRef.current = false;
           stopAudioVisualizer();
@@ -388,6 +397,11 @@ export const ChatInputBar = memo(
         return () => {
           if (silenceTimeoutRef.current) {
             clearTimeout(silenceTimeoutRef.current);
+            silenceTimeoutRef.current = null;
+          }
+          if (speechErrorTimeoutRef.current) {
+            clearTimeout(speechErrorTimeoutRef.current);
+            speechErrorTimeoutRef.current = null;
           }
           if (recognitionRef.current) {
             try {

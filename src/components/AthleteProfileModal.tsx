@@ -184,12 +184,27 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     setYearsOfExperience(athlete.yearsOfExperience);
   }, [isOpen, athlete]);
 
+  const saveSuccessTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (saveSuccessTimerRef.current) {
+        clearTimeout(saveSuccessTimerRef.current);
+        saveSuccessTimerRef.current = null;
+      }
+    };
+  }, []);
+
   if (!isOpen) return null;
 
   const notifySaved = (msg: string) => {
     setSaveError(null);
     setSaveSuccess(msg);
-    setTimeout(() => setSaveSuccess(null), 3000);
+    if (saveSuccessTimerRef.current) clearTimeout(saveSuccessTimerRef.current);
+    saveSuccessTimerRef.current = setTimeout(() => {
+      saveSuccessTimerRef.current = null;
+      setSaveSuccess(null);
+    }, 3000);
   };
 
   const displayTargetEvents = getSortedTargetEvents(athlete.targetEvents);

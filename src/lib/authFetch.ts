@@ -1,11 +1,16 @@
 import { getAuth } from 'firebase/auth';
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithTimeout } from './fetchTimeout';
+
+export type AuthFetchInit = RequestInit & {
+  timeoutMs?: number;
+};
 
 /**
  * fetch() wrapper for our own /api routes. Attaches the signed-in user's Firebase ID token
  * as `Authorization: Bearer <token>`, which the server's authMiddleware verifies.
- * Identity is never taken from the request body.
+ * Enforces a 15s default timeout unless the caller supplies an AbortSignal (e.g. /api/chat SSE) or custom timeoutMs.
  */
-export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+export async function authFetch(input: RequestInfo | URL, init: AuthFetchInit = {}): Promise<Response> {
   const headers = new Headers(init.headers || {});
   // Resolved lazily at call time; the Firebase app is initialised in ./firebase before any request is made.
   try {
@@ -17,5 +22,5 @@ export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}
   } catch (authErr) {
     console.warn('[authFetch] Could not retrieve auth token:', authErr);
   }
-  return fetch(input, { ...init, headers });
+  return fetchWithTimeout(input, { ...init, headers }, DEFAULT_FETCH_TIMEOUT_MS);
 }
