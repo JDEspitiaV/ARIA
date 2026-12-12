@@ -569,13 +569,41 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
     const abortController = new AbortController();
     activeAbortControllerRef.current = abortController;
 
-    // 120-second top-level hard timeout for entire chat request (allows 60s timeout + automatic retry)
-    const TOTAL_TIMEOUT_MS = 120000;
-    const totalTimeoutId = setTimeout(() => {
-      try {
-        abortController.abort(new Error('TIMEOUT_120S'));
-      } catch {}
-    }, TOTAL_TIMEOUT_MS);
+    // 60-second Time-To-First-Token (TTFT) + 30-second inter-chunk Inactivity Timeout (no 120s hard cap on active streams)
+    const TTFT_TIMEOUT_MS = 60000;
+    const INACTIVITY_TIMEOUT_MS = 30000;
+    let hasReceivedFirstContentChunk = false;
+
+    let inactivityTimerId: ReturnType<typeof setTimeout> | null = null;
+    const clearInactivityTimer = () => {
+      if (inactivityTimerId) {
+        clearTimeout(inactivityTimerId);
+        inactivityTimerId = null;
+      }
+    };
+    const resetInactivityTimer = () => {
+      clearInactivityTimer();
+      inactivityTimerId = setTimeout(() => {
+        try {
+          abortController.abort(new Error('TIMEOUT_INACTIVITY_30S'));
+        } catch {}
+      }, INACTIVITY_TIMEOUT_MS);
+    };
+
+    // Wait up to 60s for initial response / first SSE packet, then reset on every packet
+    let ttftTimerId: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (!hasReceivedFirstContentChunk) {
+        try {
+          abortController.abort(new Error('TIMEOUT_TTFT_60S'));
+        } catch {}
+      }
+    }, TTFT_TIMEOUT_MS);
+    const clearTtftTimer = () => {
+      if (ttftTimerId) {
+        clearTimeout(ttftTimerId);
+        ttftTimerId = null;
+      }
+    };
 
     // 25-second client-side watchdog timer: alerts athlete if no first chunk arrives
     const WATCHDOG_MS = 25000;
@@ -691,12 +719,15 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
       const decoder = new TextDecoder('utf-8');
 
       if (reader) {
+        // Headers received; start 30s inactivity watchdog (reset on every chunk or heartbeat ping)
+        resetInactivityTimer();
         let buffer = '';
         let pendingBuffer = '';
         let flushTimer: NodeJS.Timeout | null = null;
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          resetInactivityTimer();
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
@@ -709,6 +740,10 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
               try {
                 const eventData = JSON.parse(trimmed.slice(6));
                 if (eventData.type === 'chunk' && typeof eventData.text === 'string') {
+                  if (!hasReceivedFirstContentChunk) {
+                    hasReceivedFirstContentChunk = true;
+                    clearTtftTimer();
+                  }
                   // Cancel watchdog on first received chunk
                   if (watchdogTimer) {
                     clearTimeout(watchdogTimer);
@@ -728,6 +763,10 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
                   }
                 } else if (typeof eventData.text === 'string' && !eventData.type) {
                   // Standard SSE text payload fallback
+                  if (!hasReceivedFirstContentChunk) {
+                    hasReceivedFirstContentChunk = true;
+                    clearTtftTimer();
+                  }
                   if (watchdogTimer) {
                     clearTimeout(watchdogTimer);
                     watchdogTimer = null;
@@ -744,7 +783,12 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
                       );
                     }, 50);
                   }
+                } else if (eventData.type === 'heartbeat') {
+                  clearTtftTimer();
                 } else if (eventData.type === 'done') {
+                  hasReceivedFirstContentChunk = true;
+                  clearTtftTimer();
+                  clearInactivityTimer();
                   if (flushTimer) {
                     clearTimeout(flushTimer);
                     flushTimer = null;
@@ -759,6 +803,9 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
                     functionCallPayload = eventData.functionCall;
                   }
                 } else if (eventData.type === 'error') {
+                  hasReceivedFirstContentChunk = true;
+                  clearTtftTimer();
+                  clearInactivityTimer();
                   const errorToThrow: any = new Error(eventData.error || 'Streaming error');
                   if (eventData.isTimeout) {
                     errorToThrow.isTimeout = true;
@@ -773,6 +820,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
             }
           }
         }
+        clearInactivityTimer();
         if (flushTimer) {
           clearTimeout(flushTimer);
           flushTimer = null;
@@ -967,7 +1015,8 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
         err?.isTimeout || 
         err?.name === 'AbortError' || 
         err?.message === 'TIMEOUT_60S' || 
-        err?.message === 'TIMEOUT_120S' || 
+        err?.message === 'TIMEOUT_TTFT_60S' || 
+        err?.message === 'TIMEOUT_INACTIVITY_30S' || 
         abortController.signal.aborted ||
         (err?.message && (
           err.message.toLowerCase().includes('timeout') ||
@@ -994,7 +1043,8 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
       setMessages(prev => [...prev, errorMsg]);
     } finally {
       streamingAssistantIdRef.current = null;
-      if (totalTimeoutId) clearTimeout(totalTimeoutId);
+      clearTtftTimer();
+      clearInactivityTimer();
       if (watchdogTimer) clearTimeout(watchdogTimer);
       activeAbortControllerRef.current = null;
       setIsSlowWarning(false);

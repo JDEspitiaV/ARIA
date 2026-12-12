@@ -24,6 +24,7 @@ export interface StreamChatParams {
   onChunk?: (textChunk: string) => void;
   preferredModel?: string;
   timeoutMs?: number;
+  inactivityTimeoutMs?: number;
 }
 
 export interface StreamResult {
@@ -60,8 +61,9 @@ function getOpenAIClient(): OpenAI {
 }
 
 /**
- * Streams chat completion with 8s first-chunk timeout, client abort propagation,
- * one retry on 429/5xx, and optional fallback model via LLM_FALLBACK_MODEL.
+ * Streams chat completion with 60s Time-to-First-Token (TTFT) timeout,
+ * 30s inter-chunk inactivity timeout once streaming begins, client abort propagation,
+ * and optional fallback model via LLM_FALLBACK_MODEL. Active streams can run indefinitely.
  */
 export async function streamChat({
   system,
@@ -70,7 +72,8 @@ export async function streamChat({
   signal,
   onChunk,
   preferredModel,
-  timeoutMs
+  timeoutMs,
+  inactivityTimeoutMs: customInactivityMs
 }: StreamChatParams): Promise<StreamResult> {
   const client = getOpenAIClient();
   const primaryModel = preferredModel || process.env.LLM_MODEL || 'deepseek-chat';
@@ -133,12 +136,50 @@ export async function streamChat({
       const firstChunkTimeoutMs =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
           ? timeoutMs
-          : Number(process.env.LLM_FIRST_CHUNK_TIMEOUT_MS) || 15000;
+          : Number(process.env.LLM_FIRST_CHUNK_TIMEOUT_MS) || 60000;
+      const inactivityTimeoutMs =
+        typeof customInactivityMs === 'number' && Number.isFinite(customInactivityMs) && customInactivityMs > 0
+          ? customInactivityMs
+          : Number(process.env.LLM_INACTIVITY_TIMEOUT_MS) || 30000;
 
       let activeStream: any = null;
-      let timeoutId: NodeJS.Timeout | null = null;
+      let ttftTimeoutId: NodeJS.Timeout | null = null;
+      let inactivityTimeoutId: NodeJS.Timeout | null = null;
+      let rejectOnTimeout: ((err: Error) => void) | null = null;
+
+      const clearAllTimers = () => {
+        if (ttftTimeoutId) {
+          clearTimeout(ttftTimeoutId);
+          ttftTimeoutId = null;
+        }
+        if (inactivityTimeoutId) {
+          clearTimeout(inactivityTimeoutId);
+          inactivityTimeoutId = null;
+        }
+      };
+
+      const resetInactivityTimer = () => {
+        if (inactivityTimeoutId) {
+          clearTimeout(inactivityTimeoutId);
+        }
+        inactivityTimeoutId = setTimeout(() => {
+          timedOut = true;
+          const timeoutErr = new Error(
+            `Stream inactivity timeout of ${inactivityTimeoutMs}ms exceeded between chunks on model '${model}'`
+          );
+          console.warn(
+            `[LLMProvider] Stream inactivity timeout (${inactivityTimeoutMs}ms silence between chunks) on model '${model}'. Aborting.`
+          );
+          try {
+            activeStream?.controller?.abort();
+            controller.abort(timeoutErr);
+          } catch {}
+          if (rejectOnTimeout) rejectOnTimeout(timeoutErr);
+        }, inactivityTimeoutMs);
+      };
 
       const onClientAbort = () => {
+        clearAllTimers();
         try {
           activeStream?.controller?.abort();
           controller.abort(new Error('Client aborted request'));
@@ -150,14 +191,15 @@ export async function streamChat({
       }
 
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => {
+        rejectOnTimeout = reject;
+        ttftTimeoutId = setTimeout(() => {
           if (!yieldedAnyChunk) {
             timedOut = true;
             const timeoutErr = new Error(
               `Timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'`
             );
             console.warn(
-              `[LLMProvider] Hard timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'. Aborting immediately for fallback...`
+              `[LLMProvider] TTFT timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'. Aborting immediately for fallback...`
             );
             try {
               activeStream?.controller?.abort();
@@ -179,7 +221,7 @@ export async function streamChat({
           },
           {
             signal: controller.signal,
-            timeout: firstChunkTimeoutMs,
+            timeout: 30 * 60 * 1000, // Allow long active streams; enforced by 60s TTFT + 30s inactivity timers
             maxRetries: 0
           }
         );
@@ -193,7 +235,12 @@ export async function streamChat({
           }
           if (timedOut) {
             try { stream.controller?.abort(); } catch {}
-            throw new Error(`Timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'`);
+            throw new Error(`Stream timed out on model '${model}'`);
+          }
+
+          // Any incoming chunk (even empty delta/heartbeat from provider) resets inactivity once streaming starts
+          if (yieldedAnyChunk) {
+            resetInactivityTimer();
           }
 
           const delta = chunk.choices[0]?.delta;
@@ -202,11 +249,12 @@ export async function streamChat({
           if (delta.content) {
             if (!yieldedAnyChunk) {
               yieldedAnyChunk = true;
-              if (timeoutId) {
-                clearTimeout(timeoutId);
-                timeoutId = null;
+              if (ttftTimeoutId) {
+                clearTimeout(ttftTimeoutId);
+                ttftTimeoutId = null;
               }
             }
+            resetInactivityTimer();
             fullText += delta.content;
             if (onChunk) {
               onChunk(delta.content);
@@ -216,11 +264,12 @@ export async function streamChat({
           if (delta.tool_calls && delta.tool_calls.length > 0) {
             if (!yieldedAnyChunk) {
               yieldedAnyChunk = true;
-              if (timeoutId) {
-                clearTimeout(timeoutId);
-                timeoutId = null;
+              if (ttftTimeoutId) {
+                clearTimeout(ttftTimeoutId);
+                ttftTimeoutId = null;
               }
             }
+            resetInactivityTimer();
             for (const tc of delta.tool_calls) {
               const idx = tc.index ?? 0;
               if (!accumulatedToolCalls[idx]) {
@@ -237,7 +286,7 @@ export async function streamChat({
         }
 
         if (timedOut || controller.signal.aborted) {
-          throw new Error(`Timeout of ${firstChunkTimeoutMs}ms exceeded waiting for first chunk on model '${model}'`);
+          throw new Error(`Stream timed out on model '${model}'`);
         }
         if (!yieldedAnyChunk) {
           throw new Error(`Empty stream received from model '${model}' (0 chunks yielded).`);
@@ -278,7 +327,7 @@ export async function streamChat({
           throw err;
         }
 
-        const isTimeoutOrAbort = timedOut || controller.signal.aborted || err?.name === 'AbortError' || errMsg.includes('Timeout') || errMsg.includes('aborted');
+        const isTimeoutOrAbort = timedOut || controller.signal.aborted || err?.name === 'AbortError' || errMsg.includes('Timeout') || errMsg.includes('timeout') || errMsg.includes('aborted');
         const status = err?.status || err?.statusCode;
         const isRetriable = isTimeoutOrAbort || status === 429 || (status >= 500 && status < 600) || errMsg.includes('429') || errMsg.includes('500') || errMsg.includes('503');
 
@@ -308,10 +357,7 @@ export async function streamChat({
         if (signal) {
           signal.removeEventListener('abort', onClientAbort);
         }
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          timeoutId = null;
-        }
+        clearAllTimers();
       }
     }
   }

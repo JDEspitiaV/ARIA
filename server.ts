@@ -248,20 +248,23 @@ async function extractDocumentWithGemini(
       }
     }
   });
-  const prompt = `Actúa como ARIA, el sistema de inteligencia biomecánica de élite para atletismo de STRIDES.
-Analiza con máxima precisión técnica este documento o gráfica adjunta ("${fileName}").
+  const prompt = `Actúa como ARIA, el sistema de inteligencia biomecánica y OCR de élite para atletismo de STRIDES.
+Analiza con máxima precisión técnica este documento, captura de pantalla o gráfica adjunta ("${fileName}").
+
+IF THE IMAGE IS A VBT (Velocity Based Training) APP SCREENSHOT: Extract the exact numerical values visible on the screen. Look for: Load (kg), Reps, Mean Velocity (m/s), Peak Velocity (m/s), Duration (s), and ROM (cm). Format this explicitly as a JSON object inside your response so the main LLM can use it to build a Load-Velocity profile.
 
 Extrae y estructura exhaustivamente:
-1. IDENTIFICACIÓN: Nombre del atleta, fecha de evaluación, disciplina atlética, evaluador o laboratorio.
-2. MÉTRICAS CINÉTICAS Y BIOMECÁNICAS:
+1. IDENTIFICACIÓN: Nombre del atleta, fecha de evaluación, ejercicio/disciplina atlética, dispositivo/app (ej. GymAware, Vitruve, Enode, PUSH, MyLift), evaluador o laboratorio.
+2. TELEMETRÍA VBT (SI APLICA): Extrae cada serie y repetición con su Carga (kg), Repeticiones, Velocidad Media (m/s), Velocidad Pico (m/s), Duración (s), Potencia (W) y ROM (cm) en un bloque \`\`\`json ... \`\`\` explícito.
+3. MÉTRICAS CINÉTICAS Y BIOMECÁNICAS:
    - Evaluaciones de salto (CMJ, SJ, Drop Jump): Altura de salto (cm), tiempo de contacto (ms), Reactive Strength Index (RSI), potencia pico (W/kg), fuerza concéntrica/excéntrica, asimetría de extremidades.
    - Dinamometría y evaluaciones isocinéticas (ej. isocinesia a 30°/s, 60°/s, dinamometría prono/supino): Torques pico (Nm), ratios isquiosurales/cuádriceps (H:Q ratio), déficit bilateral (%) entre pierna dominante y no dominante.
    - Evaluaciones de sprint y carrera: Tiempos parciales, velocidades pico (m/s), longitud y cadencia de paso, fuerzas de impacto.
-3. CURVAS Y GRÁFICAS: Si se muestran gráficas de fuerza-tiempo, curvas de torque o diagramas angulares, describe la forma de las curvas, pendientes de desarrollo de fuerza (RFD) y puntos de inflexión.
-4. INFORME CLÍNICO / MÉDICO: Si hay resonancias, radiografías o ecografías, extrae los hallazgos anatómicos objetivos y notas de rehabilitación.
-5. RESUMEN DE TELEMETRÍA: Datos numéricos concretos para su integración en el perfil del atleta.
+4. CURVAS Y GRÁFICAS: Si se muestran gráficas de fuerza-tiempo, curvas carga-velocidad, curvas de torque o diagramas angulares, describe la forma de las curvas, pendientes de desarrollo de fuerza (RFD) y puntos de inflexión.
+5. INFORME CLÍNICO / MÉDICO: Si hay resonancias, radiografías o ecografías, extrae los hallazgos anatómicos objetivos y notas de rehabilitación.
+6. RESUMEN DE TELEMETRÍA: Todos los datos numéricos concretos preservados literalmente con sus unidades originales.
 
-REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
+REGLA: Fidelidad numérica absoluta. Nunca omitas ni redondees cifras visibles; si un dato no es legible, indícalo expresamente.`;
 
   const contents = [
     {
@@ -279,7 +282,7 @@ REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
   ];
 
       const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-      const timeoutMs = mimeType.startsWith('video/') ? 45000 : 15000;
+      const timeoutMs = 60000;
       let timeoutId: NodeJS.Timeout | null = null;
       let abortListener: (() => void) | null = null;
       const timeoutPromise = new Promise<never>((_, reject) => {
@@ -297,7 +300,17 @@ REGLA: Fidelidad estricta. Si un dato no es legible, indícalo expresamente.`;
           }),
           timeoutPromise
         ]);
-        return response?.text?.trim() || '';
+        const extractedText = response?.text?.trim() || '';
+        if (!extractedText) {
+          return '[VISION API TIMEOUT] The image was too complex to extract in 60s. Proceed with the chat, but warn the user.';
+        }
+        return extractedText;
+      } catch (err: any) {
+        if (signal?.aborted || err?.message?.includes('aborted by client')) {
+          throw err;
+        }
+        console.warn(`[Vision Extraction] Gemini extraction failed/timed out for "${fileName}":`, err?.message || err);
+        return '[VISION API TIMEOUT] The image was too complex to extract in 60s. Proceed with the chat, but warn the user.';
       } finally {
         if (timeoutId) clearTimeout(timeoutId);
         if (signal && abortListener) signal.removeEventListener('abort', abortListener);
@@ -706,13 +719,15 @@ app.get("/api/aria/health", (req, res) => {
 const ARIA_STRATEGY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h cache TTL unless ?force=true
 
 const ARIA_STRATEGY_SYSTEM_PROMPT = `You are ARIA, an elite Track & Field sprint and performance biomechanics coach.
-Generate a single, minimalist, high-impact tactical coaching directive for the athlete's HUD.
+Generate a single, minimalist, brutally specific tactical coaching directive for the athlete's HUD.
 
 STRICT RULES:
 1. Output strictly valid JSON matching: { "strategy": string }. No extra keys, no markdown, no code fences.
 2. Tone: Direct, elite coach-to-athlete precision. Zero fluff, zero greetings, zero emojis, zero self-reference.
-3. Length: 1 to 2 concise sentences (maximum 45 words).
-4. Content: Anchor the directive to the athlete's exact primary event, biomechanical telemetry or kinetic bottlenecks, active injury constraints (if any), and phase focus leading into the projected PB trajectory.
+3. Length: 1 to 2 dense, actionable sentences (maximum 50 words).
+4. MANDATORY SPECIFICITY:
+   - You MUST reference at least one concrete athlete data point provided: exact current PR(s), projected split targets (e.g., "pass 200m in 21.5s"), specific recent video telemetry/kinetic asymmetries, or named active injury constraints.
+   - STRICTLY BANNED generic phrases: "focus on form", "maintain consistency", "work on technique", "prioritize recovery", "listen to your body", "stay disciplined", or vague motivational filler.
 5. Never mention databases, algorithms, confidence percentages, or "based on your profile".`;
 
 function decodeFirestoreValue(val: any): any {
@@ -1101,36 +1116,52 @@ interface AthleteHudResponse {
   lastUpdated: string;
 }
 
+const MAX_HUD_CACHE_ENTRIES = 100;
+const athleteHudCache = new Map<string, AthleteHudResponse>();
+function setBoundedAthleteHud(athleteId: string, hud: AthleteHudResponse) {
+  if (athleteHudCache.has(athleteId)) {
+    athleteHudCache.delete(athleteId);
+  } else if (athleteHudCache.size >= MAX_HUD_CACHE_ENTRIES) {
+    const oldest = athleteHudCache.keys().next().value;
+    if (oldest !== undefined) athleteHudCache.delete(oldest);
+  }
+  athleteHudCache.set(athleteId, hud);
+}
+
 const ATHLETE_HUD_SYSTEM_PROMPT = `You are ARIA, STRIDES's elite Track & Field Biomechanics, Strength & Conditioning, and Periodization Intelligence Engine.
-Your task is to synthesize an athlete's complete profile, recent biomechanical video analyses, and current periodization context into a single, structured JSON payload for the STRIDES Athlete HUD.
+Your task is to synthesize an athlete's complete profile, recent biomechanical video analyses, and current periodization context into a single, brutally specific JSON payload for the STRIDES Athlete HUD.
 
 CRITICAL OUTPUT CONTRACT:
 1. Output MUST be strictly valid JSON matching this EXACT schema and key names — no markdown, no code fences, no extra wrapper keys, no commentary:
 {
-  "perfectStrategy": "String (Detailed tactical strategy integrating sprint/event mechanics, load tolerances, active injuries, and current periodization phase focus)",
+  "perfectStrategy": "String (Brutally specific tactical directive citing exact event split targets, PRs, biomechanical cues, video telemetry flags, and active injury load guards)",
   "pbCeilingShortTerm": [
-    { "event": "100m", "target": "10.20s", "timeframe": "Next 6 months" }
+    { "event": "400m", "target": "46.80s", "timeframe": "Next 6 months" }
   ],
   "pbCeilingLongTerm": [
-    { "event": "100m", "target": "9.85s", "biologicalCeiling": "Senior category limit" }
+    { "event": "400m", "target": "45.40s", "biologicalCeiling": "Senior category limit" }
   ],
   "perfectWarmupCompetition": [
-    "Dynamic stretch / tissue prep",
-    "Event-specific biomechanical drill",
-    "CNS potentiation / activation"
+    "800m progressive tempo jog + 2x30m high-knee walks",
+    "2x20m A-skips + 2x20m straight-leg bounds focusing on stiff ankle dorsiflexion",
+    "2x30m wicket runs (1.65m spacing) emphasizing front-side knee drive",
+    "3x30m progressive build-ups (85%, 90%, 95% race rhythm) with 3 min walk-back recovery",
+    "2x15m block clearances at race reaction cue"
   ],
   "perfectWarmupTraining": [
-    "Based on current phase: ...",
-    "Targeted kinetic correction drill"
+    "Based on current phase: Max Velocity day — 2x20m A-switches + 4x30m flys (20m run-in) with 4-5 min full recovery",
+    "3x20m stiff pogo hops (150ms ground contact target) to prime Achilles elastic recoil",
+    "2x25m sled marches or isometric hip-flexor holds to address pelvic control"
   ],
   "lastUpdated": "ISO_STRING"
 }
-2. Rules per field:
-   - "perfectStrategy": Authoritative, cohesive tactical coaching directive tailored to the athlete's target events, kinematic deficiencies, injury history, clinical/genetic constraints, and periodization phase. Never mention databases or internal JSON fields.
-   - "pbCeilingShortTerm": Realistic 3-to-6 month target mark(s) for the athlete's primary event(s) anchored to current PBs, age, and recent telemetry.
+2. MANDATORY SPECIFICITY RULES PER FIELD (NO PE-TEACHER FILLER):
+   - STRICTLY BANNED generic phrasing anywhere in the JSON: "Dynamic stretch / tissue prep", "Event-specific biomechanical drill", "CNS potentiation / activation", "focus on form", "light jog", "stretch well", or "work on technique".
+   - "perfectStrategy": MUST include exact numerical race split targets (e.g., for 400m: "Target 21.5s at 200m, hold front-side knee drive out of the blocks, and relax shoulders at 250m") or exact mechanical/load cues anchored to the athlete's real PRs, video telemetry asymmetries, clinical/genetic constraints, and injury history.
+   - "pbCeilingShortTerm": Realistic 3-to-6 month target mark(s) for the athlete's primary event(s) anchored mathematically to current PBs, age, and recent telemetry.
    - "pbCeilingLongTerm": Realistic multi-year biological / end-of-category ceiling(s) accounting for anthropometrics, age category, and training experience.
-   - "perfectWarmupCompetition": 4 to 6 concise, sequenced race-day / meet-day warmup steps optimizing neuromuscular readiness and protecting any active injury/weak link.
-   - "perfectWarmupTraining": 4 to 6 concise warmup steps explicitly adapted to "currentPeriodization" phase and recent biomechanical flags (prefix the first item with "Based on current phase: ...").
+   - "perfectWarmupCompetition": 4 to 6 concrete race-day / meet-day warmup steps. EVERY step MUST specify exact distances, reps, sets, or intensities (e.g., "2x20m A-skips", "3x30m build-ups at 85-95%", "2x15m block starts") tailored to the athlete's primary event and protecting any active injury/weak link.
+   - "perfectWarmupTraining": 4 to 6 concrete training warmup steps explicitly adapted to "currentPeriodization" phase and recent biomechanical flags, specifying exact drills, distances, reps, and recovery (prefix the first item with "Based on current phase: ...").
    - "lastUpdated": Current ISO-8601 timestamp string.
 3. Ensure every array contains non-empty strings/objects matching the schema types.`;
 
@@ -1198,12 +1229,15 @@ Synthesize and return ONLY the exact JSON object specified in your instructions.
     );
 
     const firstEventRaw = Array.isArray(athleteProfile.targetEvents) ? athleteProfile.targetEvents[0] : null;
+    const pbKeys = athleteProfile.personalBests && typeof athleteProfile.personalBests === "object"
+      ? Object.keys(athleteProfile.personalBests).filter(Boolean)
+      : [];
     const primaryEvent =
       typeof firstEventRaw === "string"
-        ? firstEventRaw.trim() || "Primary Event"
+        ? firstEventRaw.trim() || pbKeys[0] || "400m"
         : typeof firstEventRaw?.event === "string"
-        ? firstEventRaw.event.trim() || "Primary Event"
-        : "Primary Event";
+        ? firstEventRaw.event.trim() || pbKeys[0] || "400m"
+        : pbKeys[0] || "400m";
 
     const phaseLabel =
       typeof periodizationContext === "string"
@@ -1214,38 +1248,46 @@ Synthesize and return ONLY the exact JSON object specified in your instructions.
         ? periodizationContext.phase.trim()
         : "General preparatory baseline";
 
+    const primaryPb =
+      (athleteProfile.personalBests && athleteProfile.personalBests[primaryEvent]) ||
+      (pbKeys.length > 0 ? athleteProfile.personalBests[pbKeys[0]] : undefined);
+    const activeInjuryLabel =
+      Array.isArray(athleteProfile.activeInjuries) && athleteProfile.activeInjuries.length > 0
+        ? String(athleteProfile.activeInjuries[0]).trim()
+        : "the hamstring";
+
     const fallbackPayload: AthleteHudResponse = {
-      perfectStrategy: `Prioritize progressive neuromuscular readiness, clean acceleration mechanics, and controlled load management for ${primaryEvent} (${phaseLabel}) while full AI synthesis reconnects.`,
+      perfectStrategy: `Focus on ${primaryEvent} specific mechanics (${phaseLabel}). Ensure ${primaryEvent} split pacing is calculated (e.g., 21.5s at 200m for 400m${primaryPb ? `, calibrated against ${primaryPb} PB` : ''}) and protect ${activeInjuryLabel} during the drive phase.`,
       pbCeilingShortTerm: [
         {
           event: primaryEvent,
-          target: "Baseline progression pending live telemetry",
+          target: primaryPb ? `Sharpen ${primaryPb} PB via split control` : `Establish calibrated ${primaryEvent} race split benchmark`,
           timeframe: "Next 3-6 months"
         }
       ],
       pbCeilingLongTerm: [
         {
           event: primaryEvent,
-          target: "Multi-year development ceiling pending full profile synthesis",
+          target: primaryPb ? `Progress beyond ${primaryPb} PB ceiling` : `Multi-year ${primaryEvent} speed-endurance ceiling`,
           biologicalCeiling: "Senior category development"
         }
       ],
       perfectWarmupCompetition: [
-        "10 min progressive aerobic pulse-raiser and tissue prep",
-        "Dynamic hip, ankle, and hamstring mobility sequence",
-        "Event-specific A-skips, switches, and posture wickets",
-        "2-3 progressive race-pace build-ups with full recovery"
+        "800m progressive jog",
+        "2x30m A-skips",
+        "2x20m block starts",
+        "2x30m build-ups at 90-95% with 3 min walk-back recovery"
       ],
       perfectWarmupTraining: [
-        `Based on current phase: ${phaseLabel} neuromuscular preparation`,
-        "10 min low-impact dynamic mobility and core bracing",
-        "Targeted elastic stiffness pogo hops and technical drills",
-        "Progressive sub-maximal acceleration runs into main session"
+        `Based on ${phaseLabel}: 3x30m flys`,
+        "2x20m wicket runs",
+        "2x20m A-switches",
+        "2x15s isometric calf/Achilles holds per side"
       ],
       lastUpdated: nowIso
     };
 
-    // 3. Call existing generateJson helper from llmProvider.ts with graceful HTTP 200 fallback
+    // 3. Call existing generateJson helper from llmProvider.ts with graceful HTTP 200 fallback (or cached HUD)
     let payload: AthleteHudResponse = fallbackPayload;
     let usedFallback = false;
 
@@ -1291,7 +1333,14 @@ Synthesize and return ONLY the exact JSON object specified in your instructions.
       };
     } catch (llmErr: any) {
       usedFallback = true;
-      console.warn("[ARIA Athlete HUD] LLM synthesis failed; serving deterministic fallback payload:", llmErr?.message || llmErr);
+      const hudCacheKey = `${athleteId}:${primaryEvent}:${phaseLabel}`;
+      const cachedHud = athleteHudCache.get(hudCacheKey);
+      if (cachedHud) {
+        payload = cachedHud;
+        console.warn("[ARIA Athlete HUD] LLM synthesis failed; serving previously cached HUD:", llmErr?.message || llmErr);
+      } else {
+        console.warn("[ARIA Athlete HUD] LLM synthesis failed; serving dynamic athlete-specific fallback payload:", llmErr?.message || llmErr);
+      }
     }
 
     // 4. Gemini Consensus Check (20s timeout; fallback to primary payload on failure/timeout)
@@ -1393,6 +1442,11 @@ ${JSON.stringify(payload, null, 2)}`;
       console.warn("[ARIA Athlete HUD] Skipping Gemini Consensus Check because fallback payload is active.");
     } else {
       console.warn("[ARIA Athlete HUD] GEMINI_API_KEY missing; skipping Gemini Consensus Check and using primary payload.");
+    }
+
+    if (!usedFallback) {
+      const hudCacheKey = `${athleteId}:${primaryEvent}:${phaseLabel}`;
+      setBoundedAthleteHud(hudCacheKey, verifiedPayload);
     }
 
     console.log("[ARIA Athlete HUD] Sending JSON response (200):", JSON.stringify(verifiedPayload, null, 2));
@@ -1615,6 +1669,8 @@ app.post('/api/decrypt-batch', authMiddleware, async (req, res) => {
 });
 
 app.post(["/api/chat", "/api/aria"], async (req, res) => {
+  req.setTimeout(0);
+  res.setTimeout?.(0);
   let isAborted = false;
   const requestAbortController = new AbortController();
 
@@ -1682,24 +1738,31 @@ app.post(["/api/chat", "/api/aria"], async (req, res) => {
     }
 
     // Initialize SSE streaming headers early so client connection opens immediately
+    req.socket?.setTimeout(0);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     if (typeof (res as any).flushHeaders === 'function') {
       (res as any).flushHeaders();
     }
-    res.write(`: open\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`);
 
-    // Heartbeat: keeps the connection alive during the pre-stream phase
-    // (rolling summary, evidence retrieval, PDF processing).
+    // Heartbeat: keeps Render/proxies and client connection alive across long Vision OCR,
+    // evidence retrieval, thinking latency, and long active responses.
     let firstChunkSent = false;
     const heartbeatId = setInterval(() => {
       if (!res.writableEnded && !isAborted) {
-        try { res.write(`: ping ${Date.now()}\n\n`); } catch {}
+        try {
+          res.write(`data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`);
+          if (typeof (res as any).flush === 'function') {
+            (res as any).flush();
+          }
+        } catch {}
       } else {
         clearInterval(heartbeatId);
       }
-    }, 10000);
+    }, 5000);
     res.on('close', () => clearInterval(heartbeatId));
     res.on('finish', () => clearInterval(heartbeatId));
 
@@ -2136,7 +2199,7 @@ ${activeGoalsLines}${recentAchievementsLine}`;
         : undefined,
     };
 
-    const staticContextBlob = `${temporalContextText}
+    let staticContextBlob = `${temporalContextText}
 
 ATHLETE FIREBASE PROFILE:
 ${JSON.stringify(promptProfileSnapshot)}
@@ -2504,7 +2567,7 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
           if (base64) {
             try {
               console.log(`[Multimodal Image] Processing image "${fileName}" (${mime}) with Google Gen AI SDK...`);
-              const extractedImgText = await extractDocumentWithGemini(fileName, mime, base64);
+              const extractedImgText = await extractDocumentWithGemini(fileName, mime, base64, requestAbortController.signal);
               if (extractedImgText && extractedImgText.trim().length > 0) {
                 extractedFilesText += `\n\n[IMAGEN / EXAMEN CLÍNICO ADJUNTO ANALIZADO: "${fileName}"]\n${extractedImgText}`;
                 parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: extractedImgText.length, format: 'gemini_multimodal_image' });
@@ -2514,8 +2577,8 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
               }
             } catch (imgErr: any) {
               console.warn(`[Multimodal Image] Direct Gemini extraction error for "${fileName}":`, imgErr.message || imgErr);
-              extractedFilesText += `\n\n[Attached Image: ${fileName} (${mime}) - Image registered in session]`;
-              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: base64.length, format: 'image_inline_data' });
+              extractedFilesText += `\n\n[IMAGEN / EXAMEN CLÍNICO ADJUNTO: "${fileName}"]\n[VISION API TIMEOUT] The image was too complex to extract in 60s. Proceed with the chat, but warn the user.`;
+              parsedFilesLog.push({ name: fileName, type: mime, sizeOrChars: base64.length, format: 'image_vision_timeout' });
             }
           }
         } else if (mime.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(fileName)) {
@@ -2566,11 +2629,18 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
 5. If new data is extracted (PR, injury, clinical condition, genetic predisposition), invoke updateAthleteData or updateClinicalAndGeneticProfile to persist it.`;
     }
 
+    const filesSection = extractedFilesText
+      ? `\n\n[EXTRACTED FILE DATA - USE THIS TO ANSWER]:\n${extractedFilesText}\n`
+      : '';
+    if (filesSection) {
+      staticContextBlob = `${staticContextBlob}${filesSection}`;
+    }
+
     const finalUserTurnText = `SYSTEM & ATHLETE HIGH-PERFORMANCE CONTEXT:
 ${staticContextBlob}
 
 CURRENT ATHLETE QUERY:
-${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate}${hasMedicalExam ? '\n\n[NOTE: Athlete has attached medical exam/radiograph/image. Follow medical disclaimer & sports-medicine review protocols.]' : ''}`;
+${currentTurnMsg.content || userQuery}${fileAnalysisMandate}${hasMedicalExam ? '\n\n[NOTE: Athlete has attached medical exam/radiograph/image. Follow medical disclaimer & sports-medicine review protocols.]' : ''}`;
 
     llmMessages.push({
       role: 'user',
@@ -2615,13 +2685,16 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
         signal: requestAbortController.signal,
         preferredModel: undefined,
         timeoutMs: 60000,
+        inactivityTimeoutMs: 30000,
         onChunk: (textChunk: string) => {
           if (!isAborted && !res.writableEnded) {
             if (!firstChunkSent) {
-              clearInterval(heartbeatId);
               firstChunkSent = true;
             }
             res.write(`data: ${JSON.stringify({ type: 'chunk', text: textChunk })}\n\n`);
+            if (typeof (res as any).flush === 'function') {
+              (res as any).flush();
+            }
           }
         }
       });
@@ -2701,9 +2774,13 @@ ${currentTurnMsg.content || userQuery}${extractedFilesText}${fileAnalysisMandate
                 tools: undefined, // Omit tools to prevent circular tool execution
                 signal: requestAbortController.signal,
                 timeoutMs: 60000,
+                inactivityTimeoutMs: 30000,
                 onChunk: (chunk: string) => {
                   if (!isAborted && !res.writableEnded) {
                     res.write(`data: ${JSON.stringify({ type: 'chunk', text: chunk })}\n\n`);
+                    if (typeof (res as any).flush === 'function') {
+                      (res as any).flush();
+                    }
                   }
                 }
               });
@@ -3586,6 +3663,7 @@ async function startServer() {
         : Number(process.env.DEFAULT_APP_PORT) || 3000;
 
   const httpServer = http.createServer(app);
+  httpServer.requestTimeout = 0; // Never abort active SSE streams at Node's 5-min default; handled by 60s TTFT + 30s inactivity
   const enableHmr = process.env.ENABLE_HMR === 'true';
 
   if (process.env.NODE_ENV !== "production") {

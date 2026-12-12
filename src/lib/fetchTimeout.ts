@@ -110,7 +110,7 @@ export function installGlobalFetchTimeout(defaultTimeoutMs = DEFAULT_FETCH_TIMEO
   globalFetchInstalled = true;
   const nativeFetch = window.fetch.bind(window);
 
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     if (init?.signal) {
       return nativeFetch(input, init);
     }
@@ -145,4 +145,40 @@ export function installGlobalFetchTimeout(defaultTimeoutMs = DEFAULT_FETCH_TIMEO
       clearTimeout(timerId);
     }
   };
+
+  try {
+    const ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
+    const protoDesc = !ownDesc ? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window) || {}, 'fetch') : undefined;
+    const desc = ownDesc || protoDesc;
+
+    if (desc && desc.configurable === false && !desc.writable && !desc.set) {
+      return;
+    }
+
+    if (ownDesc && ownDesc.get && !ownDesc.set && ownDesc.configurable) {
+      Object.defineProperty(window, 'fetch', {
+        value: wrappedFetch,
+        configurable: true,
+        writable: true,
+      });
+      return;
+    }
+
+    if (ownDesc && !ownDesc.writable && ownDesc.configurable) {
+      Object.defineProperty(window, 'fetch', {
+        value: wrappedFetch,
+        configurable: true,
+        writable: true,
+      });
+      return;
+    }
+
+    Object.defineProperty(window, 'fetch', {
+      value: wrappedFetch,
+      configurable: true,
+      writable: true,
+    });
+  } catch (err) {
+    console.warn('[fetchTimeout] Skipping global window.fetch override (non-configurable getter):', err);
+  }
 }
