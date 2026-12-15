@@ -21,7 +21,14 @@ import {
   getPrimaryTargetEvent
 } from '../types';
 import { normalizeTargetEvents } from '../lib/normalizeProfile';
-import { compressImageFile } from '../lib/imageCompression';
+import {
+  compressImage,
+  dataUrlToFile,
+  fileToBase64,
+  getBase64ByteSize,
+  isImageAlreadyCompressed,
+  markImageCompressed
+} from '../lib/imageCompression';
 import { ChatMessageItem } from './ChatMessageItem';
 import { ChatInputBar, ChatInputBarHandle } from './ChatInputBar';
 import { 
@@ -276,7 +283,7 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
     handleSendMessageRef.current(prompt);
   }, [athlete.id, setAthlete]);
 
-  // Handle Multi-file selection & Drag-and-Drop with client-side image compression (max 1080px, JPEG 0.7)
+  // Handle Multi-file selection & Drag-and-Drop with client-side image compression (max 1024x1024, JPEG 0.7)
   const processSelectedFiles = async (selectedList: File[]) => {
     const MAX_FILE_COUNT = 10;
     const MAX_SINGLE_FILE_SIZE = 15 * 1024 * 1024; // 15MB
@@ -292,10 +299,27 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
 
     const compressedList = await Promise.all(
       selectedList.map(async (file) => {
+        const mime = (file.type || '').toLowerCase();
+        const isGif = mime === 'image/gif' || /\.gif$/i.test(file.name);
         const isRasterImage =
-          (file.type || '').toLowerCase().startsWith('image/') ||
-          /\.(jpe?g|png|webp)$/i.test(file.name);
-        return isRasterImage ? compressImageFile(file, 1080, 0.7) : file;
+          !isGif &&
+          (mime.startsWith('image/') || /\.(jpe?g|png|webp|bmp|heic|heif|avif)$/i.test(file.name));
+        if (!isRasterImage || isImageAlreadyCompressed(file)) {
+          return file;
+        }
+        try {
+          const compressedBase64 = await compressImage(file, {
+            maxWidth: 1024,
+            maxHeight: 1024,
+            quality: 0.7
+          });
+          const compressedFile = dataUrlToFile(compressedBase64, file.name, file.type || 'image/jpeg');
+          markImageCompressed(compressedFile);
+          return compressedFile;
+        } catch (err) {
+          console.warn(`[ChatContainer] Image compression failed for "${file.name}", falling back to original file:`, err);
+          return file;
+        }
       })
     );
 
@@ -508,17 +532,41 @@ La programación táctica del evento, el desarrollo de fuerza y el resguardo est
           console.warn('File upload encountered an issue, fallback to local data URIs:', err);
           uploadedFiles = await Promise.all(
             attachedFiles.map(async (file) => {
-              const base64Data = await new Promise<string>((resolve) => {
-                const reader = new FileReader();
-                reader.onload = () => resolve(reader.result as string);
-                reader.onerror = () => resolve('');
-                reader.readAsDataURL(file);
-              });
+              const mime = (file.type || '').toLowerCase();
+              const isGif = mime === 'image/gif' || /\.gif$/i.test(file.name);
+              const isImage = !isGif && (mime.startsWith('image/') || /\.(jpe?g|png|webp|bmp|heic|heif|avif)$/i.test(file.name));
+              let base64Data = '';
+              let resolvedType = file.type || 'application/octet-stream';
+              let resolvedName = file.name;
+              let resolvedSize = file.size;
+
+              if (isImage) {
+                try {
+                  base64Data = await compressImage(file, {
+                    maxWidth: 1024,
+                    maxHeight: 1024,
+                    quality: 0.7
+                  });
+                  const mimeMatch = base64Data.match(/^data:([^;]+);base64,/);
+                  if (mimeMatch?.[1]) resolvedType = mimeMatch[1];
+                  if (resolvedType === 'image/jpeg' && !/\.jpe?g$/i.test(resolvedName)) {
+                    resolvedName = `${resolvedName.replace(/\.[^.]+$/, '') || 'image'}.jpg`;
+                  }
+                  const byteSize = getBase64ByteSize(base64Data);
+                  if (byteSize > 0) resolvedSize = byteSize;
+                } catch (compressErr) {
+                  console.warn(`[ChatContainer] Image compression fallback failed for "${file.name}", reading original Base64:`, compressErr);
+                  base64Data = await fileToBase64(file).catch(() => '');
+                }
+              } else {
+                base64Data = await fileToBase64(file).catch(() => '');
+              }
+
               return {
                 url: base64Data,
-                name: file.name,
-                type: file.type || 'application/octet-stream',
-                size: file.size,
+                name: resolvedName,
+                type: resolvedType,
+                size: resolvedSize,
                 uploadedAt: new Date().toISOString()
               };
             })

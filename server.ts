@@ -82,8 +82,8 @@ import {
 
 dotenv.config();
 
-// Default LLM first chunk timeout to 60000ms (60 seconds)
-process.env.LLM_FIRST_CHUNK_TIMEOUT_MS = process.env.LLM_FIRST_CHUNK_TIMEOUT_MS || "60000";
+// Default LLM first chunk timeout to 120000ms (120 seconds); primary DeepSeek uses 30s rapid failover when Gemini fallback is active
+process.env.LLM_FIRST_CHUNK_TIMEOUT_MS = process.env.LLM_FIRST_CHUNK_TIMEOUT_MS || "120000";
 
 // Tracks whether the most recent evidence resolution returned >=1 verified paper
 let lastRetrievalHadEvidence = false;
@@ -251,7 +251,13 @@ async function extractDocumentWithGemini(
   const prompt = `Actúa como ARIA, el sistema de inteligencia biomecánica y OCR de élite para atletismo de STRIDES.
 Analiza con máxima precisión técnica este documento, captura de pantalla o gráfica adjunta ("${fileName}").
 
-IF THE IMAGE IS A VBT (Velocity Based Training) APP SCREENSHOT: Extract the exact numerical values visible on the screen. Look for: Load (kg), Reps, Mean Velocity (m/s), Peak Velocity (m/s), Duration (s), and ROM (cm). Format this explicitly as a JSON object inside your response so the main LLM can use it to build a Load-Velocity profile.
+IF THE IMAGE IS A VBT APP SCREENSHOT:
+- The app often has a table labeled 'REP', 'VEL', 'PICO', 'DUR', 'ROM' (along with the Load in kg, Exercise name, and set summary). You MUST extract every visible number from this table verbatim.
+- Example: If the table shows '1 1.190 1.67 0.89 105.7', extract it as: Rep 1: Mean Velocity 1.190 m/s, Peak Velocity 1.67 m/s, Duration 0.89s, ROM 105.7cm.
+- Also extract: Load (kg), Reps, Mean Velocity (m/s), Peak Velocity (m/s), Duration (s), and ROM (cm), and format all visible reps explicitly as a JSON object inside your response so the main LLM can build a Load-Velocity profile.
+
+IGNORE LOCKS & BLURRED CHARTS:
+- If there is a yellow padlock icon, "Unlock Premium" overlay, or blurred chart at the bottom of the screen, IGNORE IT COMPLETELY. Only extract the visible text and table data. Do NOT mention the padlock, premium lock, or blurred chart in your output.
 
 Extrae y estructura exhaustivamente:
 1. IDENTIFICACIÓN: Nombre del atleta, fecha de evaluación, ejercicio/disciplina atlética, dispositivo/app (ej. GymAware, Vitruve, Enode, PUSH, MyLift), evaluador o laboratorio.
@@ -260,11 +266,11 @@ Extrae y estructura exhaustivamente:
    - Evaluaciones de salto (CMJ, SJ, Drop Jump): Altura de salto (cm), tiempo de contacto (ms), Reactive Strength Index (RSI), potencia pico (W/kg), fuerza concéntrica/excéntrica, asimetría de extremidades.
    - Dinamometría y evaluaciones isocinéticas (ej. isocinesia a 30°/s, 60°/s, dinamometría prono/supino): Torques pico (Nm), ratios isquiosurales/cuádriceps (H:Q ratio), déficit bilateral (%) entre pierna dominante y no dominante.
    - Evaluaciones de sprint y carrera: Tiempos parciales, velocidades pico (m/s), longitud y cadencia de paso, fuerzas de impacto.
-4. CURVAS Y GRÁFICAS: Si se muestran gráficas de fuerza-tiempo, curvas carga-velocidad, curvas de torque o diagramas angulares, describe la forma de las curvas, pendientes de desarrollo de fuerza (RFD) y puntos de inflexión.
+4. CURVAS Y GRÁFICAS VISIBLES: Si hay gráficas nítidas y visibles (sin candado/desenfoque), describe la forma de las curvas, pendientes de desarrollo de fuerza (RFD) y puntos de inflexión.
 5. INFORME CLÍNICO / MÉDICO: Si hay resonancias, radiografías o ecografías, extrae los hallazgos anatómicos objetivos y notas de rehabilitación.
 6. RESUMEN DE TELEMETRÍA: Todos los datos numéricos concretos preservados literalmente con sus unidades originales.
 
-REGLA: Fidelidad numérica absoluta. Nunca omitas ni redondees cifras visibles; si un dato no es legible, indícalo expresamente.`;
+REGLA: Fidelidad numérica absoluta. Nunca omitas ni redondees cifras visibles. No menciones gráficas borrosas, candados ni secciones bloqueadas; concéntrate al 100% en extraer los valores numéricos visibles.`;
 
   const contents = [
     {
@@ -281,7 +287,8 @@ REGLA: Fidelidad numérica absoluta. Nunca omitas ni redondees cifras visibles; 
     }
   ];
 
-      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+      const primaryGeminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+      const fallbackGeminiModel = primaryGeminiModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
       const timeoutMs = 60000;
       let timeoutId: NodeJS.Timeout | null = null;
       let abortListener: (() => void) | null = null;
@@ -293,13 +300,31 @@ REGLA: Fidelidad numérica absoluta. Nunca omitas ni redondees cifras visibles; 
         }
       });
       try {
-        const response: any = await Promise.race([
-          ai.models.generateContent({
-            model: geminiModel,
-            contents
-          }),
-          timeoutPromise
-        ]);
+        let response: any;
+        try {
+          response = await Promise.race([
+            ai.models.generateContent({
+              model: primaryGeminiModel,
+              contents
+            }),
+            timeoutPromise
+          ]);
+        } catch (primaryErr: any) {
+          const msg = String(primaryErr?.message || primaryErr || '');
+          const isNotFound = primaryErr?.status === 404 || msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('no longer available');
+          if (isNotFound && !signal?.aborted) {
+            console.warn(`[Vision Extraction] Model '${primaryGeminiModel}' returned 404; retrying with '${fallbackGeminiModel}'...`);
+            response = await Promise.race([
+              ai.models.generateContent({
+                model: fallbackGeminiModel,
+                contents
+              }),
+              timeoutPromise
+            ]);
+          } else {
+            throw primaryErr;
+          }
+        }
         const extractedText = response?.text?.trim() || '';
         if (!extractedText) {
           return '[VISION API TIMEOUT] The image was too complex to extract in 60s. Proceed with the chat, but warn the user.';
@@ -309,8 +334,12 @@ REGLA: Fidelidad numérica absoluta. Nunca omitas ni redondees cifras visibles; 
         if (signal?.aborted || err?.message?.includes('aborted by client')) {
           throw err;
         }
-        console.warn(`[Vision Extraction] Gemini extraction failed/timed out for "${fileName}":`, err?.message || err);
-        return '[VISION API TIMEOUT] The image was too complex to extract in 60s. Proceed with the chat, but warn the user.';
+        const errMsg = String(err?.message || err || 'Unknown vision error');
+        console.warn(`[Vision Extraction] Gemini extraction failed for "${fileName}":`, errMsg);
+        if (errMsg.toLowerCase().includes('timeout')) {
+          return '[VISION API TIMEOUT] The image was too complex to extract in 60s. Proceed with the chat, but warn the user.';
+        }
+        return `[VISION API ERROR] Vision extraction failed (${errMsg}). Proceed with the chat, but warn the user.`;
       } finally {
         if (timeoutId) clearTimeout(timeoutId);
         if (signal && abortListener) signal.removeEventListener('abort', abortListener);
@@ -1214,13 +1243,13 @@ app.post("/api/aria/athlete-hud", async (req, res) => {
     const userPrompt = `CURRENT TIMESTAMP: ${nowIso}
 
 ATHLETE PROFILE:
-${JSON.stringify(athleteProfile, null, 2)}
+${JSON.stringify(athleteProfile)}
 
 RECENT BIOMECHANICAL ANALYSES:
-${analysesList.length > 0 ? JSON.stringify(analysesList, null, 2) : "No recent analyses provided."}
+${analysesList.length > 0 ? JSON.stringify(analysesList) : "No recent analyses provided."}
 
 CURRENT PERIODIZATION CONTEXT:
-${periodizationContext ? JSON.stringify(periodizationContext, null, 2) : "No formal periodization provided (assume general preparatory baseline)."}
+${periodizationContext ? JSON.stringify(periodizationContext) : "No formal periodization provided (assume general preparatory baseline)."}
 
 Synthesize and return ONLY the exact JSON object specified in your instructions.`;
 
@@ -1361,19 +1390,19 @@ Synthesize and return ONLY the exact JSON object specified in your instructions.
         const consensusPrompt = `Verify this JSON matches the exact athlete data provided. If there are contradictions with the data, correct the JSON and return it. Otherwise, return the JSON unchanged.
 
 ATHLETE PROFILE:
-${JSON.stringify(athleteProfile, null, 2)}
+${JSON.stringify(athleteProfile)}
 
 RECENT BIOMECHANICAL ANALYSES:
-${analysesList.length > 0 ? JSON.stringify(analysesList, null, 2) : "No recent analyses provided."}
+${analysesList.length > 0 ? JSON.stringify(analysesList) : "No recent analyses provided."}
 
 CURRENT PERIODIZATION CONTEXT:
-${periodizationContext ? JSON.stringify(periodizationContext, null, 2) : "No formal periodization provided (assume general preparatory baseline)."}
+${periodizationContext ? JSON.stringify(periodizationContext) : "No formal periodization provided (assume general preparatory baseline)."}
 
 GENERATED HUD JSON:
-${JSON.stringify(payload, null, 2)}`;
+${JSON.stringify(payload)}`;
 
         const consensusPromise = ai.models.generateContent({
-          model: 'gemini-2.5-flash', // Faster model for quick consensus
+          model: 'gemini-3.5-flash-lite', // Fast active model for quick consensus
           contents: consensusPrompt,
           config: {
             responseMimeType: 'application/json'
@@ -1581,7 +1610,7 @@ MEDIAPIPE 3D LANDMARK COORDINATES:
 ${serializedLandmarks}
 
 ATHLETE MEDICAL, INJURY & EVENT HISTORY:
-${JSON.stringify(historyContext, null, 2)}
+${JSON.stringify(historyContext)}
 
 CURRENT PERIODIZATION & TRAINING PHASE:
 ${periodizationSummary}
@@ -2034,9 +2063,9 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
     lastRetrievalHadEvidence = filteredLiterature.length > 0;
     const retrievalLatencyMs = Date.now() - retrievalStart;
 
-    // 2. Format verified peer-reviewed literature with numbered [REF-N] identifiers (max 3 papers, abstracts truncated to 100 chars)
+    // 2. Format verified peer-reviewed literature with numbered [REF-N] identifiers (max 2 papers, abstracts truncated to 100 chars)
     const evidenceUrlSet = new Set<string>();
-    const topLiterature = filteredLiterature.slice(0, 3);
+    const topLiterature = filteredLiterature.slice(0, 2);
     const verifiedLiteratureText = topLiterature.length > 0 
       ? topLiterature.map((doc, idx) => {
           const i = idx + 1;
@@ -2068,7 +2097,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
       ? `EVENT REFERENCE STANDARDS (${relevantStandard.eventName}):\n${relevantStandard.content}`
       : "No event-specific benchmark standards retrieved.";
 
-    // 5. Format Athlete Video Analysis History & Kinematic Telemetry (last 2 analyses, top 3 critical metrics)
+    // 5. Format Athlete Video Analysis History & Kinematic Telemetry (last 1 analysis, top 3 critical metrics)
     const selectTopCriticalMetrics = (metrics: any[] = []) => {
       const statusPriority: Record<string, number> = { CRITICAL: 0, DEFICIENT: 1, OPTIMAL: 2 };
       return [...metrics]
@@ -2076,7 +2105,7 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
         .slice(0, 3);
     };
 
-    const userVideoAnalyses = (videoAnalyses || athleteProfile.videoAnalyses || []).slice(-2);
+    const userVideoAnalyses = (videoAnalyses || athleteProfile.videoAnalyses || []).slice(-1);
     const videoTelemetryText = userVideoAnalyses.length > 0
       ? userVideoAnalyses.map((v: any, idx: number) => {
           const topCriticalMetrics = selectTopCriticalMetrics(
@@ -2092,8 +2121,8 @@ CONTEXTO DE ENTRENAMIENTO INFERIDO (CONSTRUIDO DE LA CONVERSACIÓN):
         }).join("\n\n")
       : "No video analysis telemetry recorded yet for this athlete.";
 
-    // 6. Cross-Thread Historical Memory & Key Facts (last 3 cross-thread facts)
-    const recentPastFacts = Array.isArray(pastThreadFacts) ? pastThreadFacts.slice(-3) : [];
+    // 6. Cross-Thread Historical Memory & Key Facts (last 2 cross-thread facts)
+    const recentPastFacts = Array.isArray(pastThreadFacts) ? pastThreadFacts.slice(-2) : [];
     const pastFactsText = recentPastFacts.length > 0
       ? `ATHLETE CROSS-THREAD HISTORICAL MEMORY (OBSERVATIONS & RECENT SESSIONS):\n${recentPastFacts.join('\n')}`
       : "No prior cross-thread history logged.";
@@ -2629,11 +2658,23 @@ ${periodizationSection}${literatureSection}${coachingSection}`.trim();
 5. If new data is extracted (PR, injury, clinical condition, genetic predisposition), invoke updateAthleteData or updateClinicalAndGeneticProfile to persist it.`;
     }
 
-    const filesSection = extractedFilesText
-      ? `\n\n[EXTRACTED FILE DATA - USE THIS TO ANSWER]:\n${extractedFilesText}\n`
+    const MAX_EXTRACTED_FILES_CHARS = 2000;
+    const boundedExtractedFilesText = extractedFilesText.length > MAX_EXTRACTED_FILES_CHARS
+      ? `${extractedFilesText.slice(0, MAX_EXTRACTED_FILES_CHARS)}\n...[truncated]`
+      : extractedFilesText;
+    const filesSection = boundedExtractedFilesText
+      ? `\n\n[EXTRACTED FILE DATA - USE THIS TO ANSWER]:\n${boundedExtractedFilesText}\n`
       : '';
+
+    const MAX_STATIC_CONTEXT_CHARS = 16000;
     if (filesSection) {
-      staticContextBlob = `${staticContextBlob}${filesSection}`;
+      const baseBudget = Math.max(0, MAX_STATIC_CONTEXT_CHARS - filesSection.length);
+      const trimmedBase = staticContextBlob.length > baseBudget
+        ? `${staticContextBlob.slice(0, Math.max(0, baseBudget - 15))}\n...[truncated]`
+        : staticContextBlob;
+      staticContextBlob = `${trimmedBase}${filesSection}`.slice(0, MAX_STATIC_CONTEXT_CHARS);
+    } else if (staticContextBlob.length > MAX_STATIC_CONTEXT_CHARS) {
+      staticContextBlob = `${staticContextBlob.slice(0, MAX_STATIC_CONTEXT_CHARS - 15)}\n...[truncated]`;
     }
 
     const finalUserTurnText = `SYSTEM & ATHLETE HIGH-PERFORMANCE CONTEXT:
@@ -2684,7 +2725,7 @@ ${currentTurnMsg.content || userQuery}${fileAnalysisMandate}${hasMedicalExam ? '
         tools: ARIA_TOOLS,
         signal: requestAbortController.signal,
         preferredModel: undefined,
-        timeoutMs: 60000,
+        timeoutMs: 120000,
         inactivityTimeoutMs: 30000,
         onChunk: (textChunk: string) => {
           if (!isAborted && !res.writableEnded) {
@@ -2773,7 +2814,7 @@ ${currentTurnMsg.content || userQuery}${fileAnalysisMandate}${hasMedicalExam ? '
                 messages: continuationMessages,
                 tools: undefined, // Omit tools to prevent circular tool execution
                 signal: requestAbortController.signal,
-                timeoutMs: 60000,
+                timeoutMs: 120000,
                 inactivityTimeoutMs: 30000,
                 onChunk: (chunk: string) => {
                   if (!isAborted && !res.writableEnded) {
@@ -2813,7 +2854,7 @@ ${currentTurnMsg.content || userQuery}${fileAnalysisMandate}${hasMedicalExam ? '
             coachingMedia,
             {
               strict: process.env.STRICT_CITATION_GROUNDING !== "false",
-              maxRefCount: filteredLiterature.length
+              maxRefCount: topLiterature.length
             }
           );
           res.write(`data: ${JSON.stringify({ 
@@ -3115,7 +3156,7 @@ ${currentTurnMsg.content || userQuery}${fileAnalysisMandate}${hasMedicalExam ? '
       coachingMedia,
       {
         strict: process.env.STRICT_CITATION_GROUNDING !== "false",
-        maxRefCount: filteredLiterature.length
+        maxRefCount: topLiterature.length
       }
     );
 

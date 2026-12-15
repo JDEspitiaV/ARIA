@@ -10,6 +10,12 @@ import {
   Plus
 } from 'lucide-react';
 import { AttachedFile } from '../types';
+import {
+  compressImage,
+  dataUrlToFile,
+  isImageAlreadyCompressed,
+  markImageCompressed
+} from '../lib/imageCompression';
 
 export type AttachmentTabKey = 'documents' | 'images' | 'videos' | 'links';
 
@@ -72,10 +78,47 @@ export const AttachmentTabs: React.FC<AttachmentTabsProps> = ({
     .map((file, index) => ({ file, index }))
     .filter(({ file }) => classifyLocalFile(file) === 'videos');
 
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const compressSelectedImages = async (selected: File[]): Promise<File[]> => {
+    return Promise.all(
+      selected.map(async (file) => {
+        const mime = (file.type || '').toLowerCase();
+        const isGif = mime === 'image/gif' || /\.gif$/i.test(file.name);
+        const isImage = !isGif && (mime.startsWith('image/') || /\.(jpe?g|png|webp|bmp|heic|heif|avif)$/i.test(file.name));
+        if (!isImage || isImageAlreadyCompressed(file)) {
+          return file;
+        }
+        try {
+          const compressedBase64 = await compressImage(file, {
+            maxWidth: 1024,
+            maxHeight: 1024,
+            quality: 0.7
+          });
+          const compressedFile = dataUrlToFile(compressedBase64, file.name, file.type || 'image/jpeg');
+          markImageCompressed(compressedFile);
+          return compressedFile;
+        } catch (err) {
+          console.warn(`[AttachmentTabs] Image compression failed for "${file.name}", falling back to original file:`, err);
+          return file;
+        }
+      })
+    );
+  };
+
+  const handleInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
-    onAddFiles(Array.from(e.target.files));
+    const rawFiles = Array.from(e.target.files);
     e.target.value = '';
+    const processedFiles = await compressSelectedImages(rawFiles);
+    onAddFiles(processedFiles);
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    if (isDisabled || !e.dataTransfer?.files || e.dataTransfer.files.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rawFiles = Array.from(e.dataTransfer.files);
+    const processedFiles = await compressSelectedImages(rawFiles);
+    onAddFiles(processedFiles);
   };
 
   const handleSubmitLink = () => {
@@ -164,7 +207,16 @@ export const AttachmentTabs: React.FC<AttachmentTabsProps> = ({
   ];
 
   return (
-    <div className="mb-2 p-3 rounded-xl bg-zinc-900 border border-zinc-800 shadow-lg font-mono text-xs space-y-2.5">
+    <div
+      className="mb-2 p-3 rounded-xl bg-zinc-900 border border-zinc-800 shadow-lg font-mono text-xs space-y-2.5"
+      onDragOver={(e) => {
+        if (!isDisabled) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+      onDrop={handleDrop}
+    >
       {/* Header + Tab Buttons */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800">
         <div className="flex flex-wrap gap-1.5">
