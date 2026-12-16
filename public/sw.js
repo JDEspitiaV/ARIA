@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'strides-shell-v1';
+const CACHE_VERSION = (self.__ARIA_BUILD_ID__ || 'strides-shell-fallback');
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -14,7 +14,7 @@ self.addEventListener('install', (event) => {
     caches.open(CACHE_VERSION).then((cache) =>
       Promise.allSettled(
         PRECACHE_URLS.map((url) =>
-          cache.add(url).catch(() => undefined)
+          cache.add(new Request(url, { cache: 'reload' })).catch(() => undefined)
         )
       )
     )
@@ -34,6 +34,10 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (e) => {
+  if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting();
+});
+
 function fetchWithSwTimeout(request, timeoutMs = 10000) {
   if (typeof AbortController === 'undefined') {
     return fetch(request);
@@ -51,13 +55,13 @@ function fetchWithSwTimeout(request, timeoutMs = 10000) {
 }
 
 function shouldCacheStaticAsset(pathname) {
-  if (pathname === '/' || pathname === '/index.html' || pathname === '/manifest.webmanifest') {
+  if (pathname === '/manifest.webmanifest') {
     return true;
   }
   if (pathname.startsWith('/assets/')) {
     return true;
   }
-  return /\.(?:js|mjs|css|svg|png|jpe?g|webp|ico|woff2?)$/i.test(pathname);
+  return /\.(?:svg|png|jpe?g|webp|ico|woff2?|ttf|otf|eot)$/i.test(pathname);
 }
 
 self.addEventListener('fetch', (event) => {
@@ -74,7 +78,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never intercept cross-origin requests (Firebase, Cloudinary, Google Picker, etc.)
+  // Never intercept cross-origin requests (Firebase, Gemini, Cloudinary, Google Picker, etc.)
   if (url.origin !== self.location.origin) {
     return;
   }
@@ -90,49 +94,70 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  const isNavigation = request.mode === 'navigate';
-  if (!isNavigation && !shouldCacheStaticAsset(url.pathname)) {
-    return;
-  }
+  const isNavigation =
+    request.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname === '/index.html';
 
-  // Cache-First strategy for app shell & static assets
-  event.respondWith(
-    (async () => {
-      const cache = await caches.open(CACHE_VERSION);
-      const cachedResponse =
-        (await cache.match(request)) ||
-        (isNavigation ? await cache.match('/index.html') : undefined) ||
-        (isNavigation ? await cache.match('/') : undefined);
-
-      if (cachedResponse) {
-        // Revalidate in background without blocking the cached shell
-        event.waitUntil(
-          fetchWithSwTimeout(request, 10000)
-            .then((networkRes) => {
-              if (networkRes && networkRes.ok && networkRes.type === 'basic') {
-                return cache.put(request, networkRes.clone());
-              }
-            })
-            .catch(() => undefined)
-        );
-        return cachedResponse;
-      }
-
-      try {
-        const networkResponse = await fetchWithSwTimeout(request, 10000);
-        if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
-          await cache.put(request, networkResponse.clone());
-        }
-        return networkResponse;
-      } catch (err) {
-        if (isNavigation) {
-          const fallbackShell = (await cache.match('/index.html')) || (await cache.match('/'));
+  // Network-first (2.5s timeout) for navigation / HTML shell; fallback to cache only when offline or timed out
+  if (isNavigation) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_VERSION);
+        try {
+          const networkResponse = await fetchWithSwTimeout(request, 2500);
+          if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
+            await cache.put(request, networkResponse.clone());
+            if (url.pathname === '/' || url.pathname === '/index.html') {
+              await cache.put('/index.html', networkResponse.clone());
+            }
+          }
+          return networkResponse;
+        } catch (err) {
+          const fallbackShell =
+            (await cache.match(request)) ||
+            (await cache.match('/index.html')) ||
+            (await cache.match('/'));
           if (fallbackShell) {
             return fallbackShell;
           }
+          throw err;
         }
-        throw err;
+      })()
+    );
+    return;
+  }
+
+  if (!shouldCacheStaticAsset(url.pathname)) {
+    return;
+  }
+
+  // Cache-First ONLY for hashed immutable assets (/assets/*), fonts, images, and /manifest.webmanifest
+  event.respondWith(
+    (async () => {
+      const cache = await caches.open(CACHE_VERSION);
+      const cachedResponse = await cache.match(request);
+
+      if (cachedResponse) {
+        if (url.pathname === '/manifest.webmanifest') {
+          event.waitUntil(
+            fetchWithSwTimeout(request, 10000)
+              .then((networkRes) => {
+                if (networkRes && networkRes.ok && networkRes.type === 'basic') {
+                  return cache.put(request, networkRes.clone());
+                }
+              })
+              .catch(() => undefined)
+          );
+        }
+        return cachedResponse;
       }
+
+      const networkResponse = await fetchWithSwTimeout(request, 10000);
+      if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
+        await cache.put(request, networkResponse.clone());
+      }
+      return networkResponse;
     })()
   );
 });
